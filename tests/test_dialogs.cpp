@@ -5,6 +5,7 @@
 #include "net/ApiClient.h"
 #include "net/OAuthClient.h"
 #include "ui/BlameDialog.h"
+#include "ui/BranchBase.h"
 #include "ui/BranchDialog.h"
 #include "ui/CloneDialog.h"
 #include "ui/ConflictDialog.h"
@@ -19,6 +20,8 @@
 
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
+
+#include <QLabel>
 
 // Every dialog must at least construct and show without crashing
 // (regression test for the Settings identity-tab nullptr crash).
@@ -56,6 +59,39 @@ private slots:
             QVERIFY(QTest::qWaitForWindowExposed(dlg, 15000));
             dlg->close();
         }
+    }
+
+    // The dialog must show the branch it will fork from. The context menu
+    // passes the selected branch; the toolbar/HEAD path passes the current
+    // branch (or "HEAD" when detached).
+    void branchDialogShowsItsBase() {
+        auto baseLabel = [](const QString &base) {
+            BranchDialog dlg(base);
+            for (QLabel *l : dlg.findChildren<QLabel *>()) {
+                if (l->text().startsWith(QStringLiteral("⑂ ")))
+                    return l->text();
+            }
+            return QString();
+        };
+        QCOMPARE(baseLabel(QStringLiteral("feature")), QStringLiteral("⑂ feature"));
+        QCOMPARE(baseLabel(QStringLiteral("main")), QStringLiteral("⑂ main"));
+        QCOMPARE(baseLabel(QStringLiteral("HEAD")), QStringLiteral("⑂ HEAD"));
+    }
+
+    // Base resolution: explicit selection wins; no selection means HEAD;
+    // detached HEAD falls back to the literal "HEAD" ref (valid start point,
+    // and no empty "Created at").
+    void branchBaseFallsBackToHead() {
+        HeadState onMain;
+        onMain.branch = QStringLiteral("main");
+        QCOMPARE(branchBaseForDialog(QString(), onMain), QStringLiteral("main"));
+        QCOMPARE(branchBaseForDialog(QStringLiteral("feature"), onMain),
+                 QStringLiteral("feature"));
+
+        HeadState detached;
+        detached.detached = true;
+        detached.oid = QStringLiteral("abc123");
+        QCOMPARE(branchBaseForDialog(QString(), detached), QStringLiteral("HEAD"));
     }
 };
 

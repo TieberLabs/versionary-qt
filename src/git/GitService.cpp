@@ -272,11 +272,21 @@ bool GitService::currentBranchHasUpstream() {
     return r.ok();
 }
 
-void GitService::addBranch(const QString &name, bool checkout) {
+// Create a branch. With an empty baseRef the branch is created from HEAD
+// (the toolbar path, where there is no selection); otherwise from baseRef
+// (the branch selected in the source tree). git applies the start point to
+// both `git branch` and `git checkout -b`.
+void GitService::addBranch(const QString &name, bool checkout,
+                           const QString &baseRef) {
+    if (name.trimmed().isEmpty())
+        throw GitException("Branch name is required");
+    QStringList args = {checkout ? "checkout" : "branch"};
     if (checkout)
-        runOrThrow({"checkout", "-b", name});
-    else
-        runOrThrow({"branch", name});
+        args << "-b";
+    args << name;
+    if (!baseRef.isEmpty())
+        args << baseRef;
+    runOrThrow(args);
 }
 
 void GitService::renameBranch(const QString &oldName, const QString &newName, bool renameRemote) {

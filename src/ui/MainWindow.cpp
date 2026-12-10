@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "ActionToolBar.h"
 #include "AsyncHelper.h"
+#include "BranchBase.h"
 #include "BranchDialog.h"
 #include "CloneDialog.h"
 #include "ErrorDialog.h"
@@ -130,7 +131,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(toolbar, &ActionToolBar::pullRequested, this, &MainWindow::doPull);
     connect(toolbar, &ActionToolBar::pushRequested, this, &MainWindow::doPush);
     connect(toolbar, &ActionToolBar::stashRequested, this, &MainWindow::openStashDialog);
-    connect(toolbar, &ActionToolBar::addBranchRequested, this, &MainWindow::openBranchDialog);
+    connect(toolbar, &ActionToolBar::addBranchRequested, this,
+            [this] { openBranchDialog(); });
     connect(toolbar, &ActionToolBar::settingsRequested, this, &MainWindow::openSettings);
     connect(toolbar, &ActionToolBar::coffeeRequested, this, &MainWindow::openSupportLink);
 
@@ -622,10 +624,15 @@ void MainWindow::openStashDialog() {
         [this](const QString &e) { showOpError("Stash", e); });
 }
 
-void MainWindow::openBranchDialog() {
+void MainWindow::openBranchDialog(const QString &baseRef) {
     if (!ensureRepoSelected())
         return;
-    BranchDialog dlg(m_repos->headState().branch, this);
+    const HeadState head = m_repos->headState();
+    // The context menu passes the selected branch; the toolbar passes an
+    // empty ref and falls back to HEAD. Branch from that base so a
+    // non-checked-out selection no longer silently branches from HEAD.
+    const QString base = branchBaseForDialog(baseRef, head);
+    BranchDialog dlg(base, this);
     if (dlg.exec() != QDialog::Accepted)
         return;
     if (dlg.branchName().isEmpty()) {
@@ -636,7 +643,7 @@ void MainWindow::openBranchDialog() {
     const bool checkout = dlg.checkoutAfter();
     setBusy(true);
     runBackgroundVoid(
-        this, [this, name, checkout] { m_git->addBranch(name, checkout); },
+        this, [this, name, checkout, base] { m_git->addBranch(name, checkout, base); },
         [this] {
             setBusy(false);
             refreshAfterBranchChange();

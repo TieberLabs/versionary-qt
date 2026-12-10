@@ -11,12 +11,16 @@
 #include "ui/SourceTreeWidget.h"
 
 #include <QDropEvent>
+#include <QMenu>
 #include <QMimeData>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThreadPool>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QtTest/QtTest>
+
+#include <functional>
 
 namespace {
 // Must match SourceTreeWidget.cpp roles/mime (tree item contract).
@@ -236,6 +240,125 @@ private slots:
         QVERIFY2(leaf, "main branch leaf missing");
         QVERIFY2(leaf->text(0).startsWith(QString("✓")),
                  qPrintable("unmarked current branch: " + leaf->text(0)));
+        for (int i = 0; i < 20; ++i) {
+            QThreadPool::globalInstance()->waitForDone(10000);
+            QTest::qWait(50);
+            if (QThreadPool::globalInstance()->activeThreadCount() == 0)
+                break;
+        }
+    }
+
+    // Regression: right-click "New Branch…" on a branch leaf must emit that
+    // branch's ref so the dialog/service can create from the selection.
+    // Selecting the checked-out branch keeps the old behavior (ref == current
+    // branch); the toolbar path (empty ref) stays HEAD-based by default.
+    void newBranchContextMenuEmitsSelectedRef() {
+        AuthStore auth(m_tmp->path() + "/tokens-treeops.json");
+        SshStore ssh(m_tmp->path() + "/ssh-treeops.json");
+        ApiClient api;
+        GitService git(&auth, &ssh, &api);
+        git.setRepoPath(m_repo);
+        // Fixture state from initTestCase: HEAD on main, feature not checked out.
+        QCOMPARE(git.currentBranch(), QString("main"));
+
+        RepoManager mgr;
+        mgr.load();
+        // A previous test in this binary may have left another repo
+        // selected; make sure the fixture repo is the active one.
+        const auto repos = mgr.repositories();
+        int fixtureIndex = -1;
+        for (int i = 0; i < repos.size(); ++i) {
+            if (repos[i].path == m_repo) {
+                fixtureIndex = i;
+                break;
+            }
+        }
+        QVERIFY2(fixtureIndex >= 0, "fixture repo missing from repository store");
+        mgr.selectRepository(fixtureIndex);
+        QCOMPARE(mgr.selectedPath(), m_repo);
+
+        SourceTreeWidget tree(&git, &mgr);
+        tree.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tree, 15000));
+        tree.refresh();
+        QTreeWidget *view = tree.findChild<QTreeWidget *>();
+        QVERIFY(view);
+
+        QSignalSpy spy(&tree, &SourceTreeWidget::addBranchRequested);
+        QVERIFY(spy.isValid());
+
+        QString problem;
+        int attempts = 0;
+        // Fires inside the menu's nested event loop (QMenu::exec) and
+        // picks "New Branch…".
+        std::function<void()> triggerNewBranch;
+        triggerNewBranch = [&]() {
+            QMenu *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu) {
+                for (QWidget *w : QApplication::topLevelWidgets()) {
+                    auto *m = qobject_cast<QMenu *>(w);
+                    if (m && m->isVisible()) {
+                        menu = m;
+                        break;
+                    }
+                }
+            }
+            if (!menu) {
+                if (++attempts < 10) {
+                    QTimer::singleShot(50, this, triggerNewBranch);
+                    return;
+                }
+                problem = "context menu did not open";
+                return;
+            }
+            for (QAction *a : menu->actions()) {
+                if (a->text().contains("New Branch")) {
+                    a->trigger();
+                    // Close the menu explicitly: QMenu::exec must return
+                    // before the next right-click in this test.
+                    menu->close();
+                    return;
+                }
+            }
+            problem = "context menu has no New Branch action";
+        };
+
+        // Drives the real right-click path: a context-menu event on the item's
+        // viewport position runs QTreeWidget -> customContextMenuRequested ->
+        // onContextMenu, and the menu's nested loop lets the timer above
+        // trigger "New Branch…". The signal is already recorded when this
+        // returns.
+        auto openBranchMenu = [&](const QString &ref) -> bool {
+            view->expandAll();
+            QTreeWidgetItem *item = findLeafByRef(view, ref);
+            if (!item)
+                return false;
+            view->scrollToItem(item);
+            const QPoint at = view->visualItemRect(item).center();
+            problem.clear();
+            attempts = 0;
+            QTimer::singleShot(100, this, triggerNewBranch);
+            // The event must carry the item position in both coordinates:
+            // Qt maps the global position into the viewport, and mixing
+            // the two offsets the hit test (when the window is offset).
+            QContextMenuEvent ctx(QContextMenuEvent::Mouse, at, at);
+            QApplication::sendEvent(view->viewport(), &ctx);
+            return true;
+        };
+
+        auto expectRef = [&](const QString &ref, const QString &expected) {
+            QTRY_VERIFY_WITH_TIMEOUT(findLeafByRef(view, ref) != nullptr, 15000);
+            QVERIFY(openBranchMenu(ref));
+            if (spy.count() == 0)
+                QFAIL(problem.isEmpty() ? "no New Branch action triggered"
+                                       : qPrintable(problem));
+            QCOMPARE(spy.takeFirst().at(0).toString(), expected);
+        };
+
+        expectRef("feature", QString("feature")); // non-checked-out selection
+        expectRef("main", QString("main"));       // checked-out selection
+
+        // Drain pool workers before the widget dies (see above).
         for (int i = 0; i < 20; ++i) {
             QThreadPool::globalInstance()->waitForDone(10000);
             QTest::qWait(50);

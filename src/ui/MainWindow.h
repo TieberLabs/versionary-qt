@@ -69,7 +69,7 @@ private slots:
     void pushPlain();
     void pushWithUpstream();
     void openStashDialog();
-    void openBranchDialog();
+    void openBranchDialog(const QString &baseRef = QString());
     void openCloneDialog();
     void openSettings();
     void openSupportLink();

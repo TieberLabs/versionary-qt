@@ -52,7 +52,9 @@ public:
     // Used to offer "--set-upstream" before pushing instead of parsing
     // (possibly localized) git error text.
     bool currentBranchHasUpstream();
-    void addBranch(const QString &name, bool checkout);    void renameBranch(const QString &oldName, const QString &newName, bool renameRemote);
+    void addBranch(const QString &name, bool checkout,
+                   const QString &baseRef = QString());
+    void renameBranch(const QString &oldName, const QString &newName, bool renameRemote);
     void deleteBranch(const QString &branch, bool remote, bool deleteRemoteToo = false);
     void mergeBranch(const QString &source, const QString &target);
     void mergeIntoCurrent(const QString &branch);

@@ -389,6 +389,88 @@ private slots:
         QVERIFY(m_git->resetSubmodule("vendor/lib"));
     }
 
+    // Regression: "New Branch…" from the context menu must create the new
+    // branch from the selected ref, not from HEAD. An empty/omitted base
+    // keeps the old HEAD behavior (the toolbar path has no selection).
+    void addBranchUsesSelectedBaseRef() {
+        GitRunner git;
+        auto run = [&](const QStringList &args) {
+            const GitResult r = git.run(args, m_work);
+            QVERIFY2(r.ok(), qPrintable(r.stderrText));
+        };
+        // Void-returning helper: QVERIFY/QCOMPARE inside a value-returning
+        // lambda would conflict with the macros' early `return`.
+        auto expectTip = [&](const QString &branch, const QString &expected) {
+            const GitResult r = git.run({"rev-parse", branch}, m_work);
+            QVERIFY2(r.ok(), qPrintable("rev-parse " + branch + ": " + r.stderrText));
+            QCOMPARE(r.stdoutText.trimmed(), expected);
+        };
+
+        // Fixture: ab-feature is one commit ahead of main; HEAD returns to
+        // main, so ab-feature is a non-checked-out selection (the bug
+        // scenario: right-click ab-feature while main is checked out).
+        run({"checkout", "-q", "main"});
+        run({"checkout", "-qb", "ab-feature"});
+        QFile f(m_work + "/ab.txt");
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        f.write("ab\n");
+        f.close();
+        run({"add", "ab.txt"});
+        run({"commit", "-m", "ab feature"});
+        run({"checkout", "-q", "main"});
+        QString mainTip, featureTip;
+        const GitResult mainR = git.run({"rev-parse", "main"}, m_work);
+        const GitResult featR = git.run({"rev-parse", "ab-feature"}, m_work);
+        QVERIFY2(mainR.ok(), qPrintable(mainR.stderrText));
+        QVERIFY2(featR.ok(), qPrintable(featR.stderrText));
+        mainTip = mainR.stdoutText.trimmed();
+        featureTip = featR.stdoutText.trimmed();
+        QVERIFY(mainTip != featureTip);
+
+        // Non-checked-out base: new branch must sit at the selection's tip.
+        m_git->addBranch("ab-from-feature", false, "ab-feature");
+        expectTip("ab-from-feature", featureTip);
+
+        // Empty base (toolbar path / omitted): unchanged HEAD behavior.
+        m_git->addBranch("ab-from-head", false);
+        expectTip("ab-from-head", mainTip);
+        m_git->addBranch("ab-from-head-explicit", false, QString());
+        expectTip("ab-from-head-explicit", mainTip);
+        QCOMPARE(m_git->currentBranch(), QString("main"));
+
+        // Base == current branch: identical to the old behavior (no change
+        // when the checked-out branch is the selection).
+        m_git->addBranch("ab-from-current", false, "main");
+        expectTip("ab-from-current", mainTip);
+        QCOMPARE(m_git->currentBranch(), QString("main"));
+
+        // Checkout variant: created at the selection's tip and checked out.
+        m_git->addBranch("ab-co-feature", true, "ab-feature");
+        QCOMPARE(m_git->currentBranch(), QString("ab-co-feature"));
+        expectTip("ab-co-feature", featureTip);
+
+        // Empty base now means "wherever HEAD is" (ab-co-feature's tip),
+        // not "main" — guards against hardcoding any particular branch.
+        m_git->addBranch("ab-head-now", false);
+        expectTip("ab-head-now", featureTip);
+
+        // Unknown base ref: the service must surface the git error.
+        bool threw = false;
+        try {
+            m_git->addBranch("ab-bad", false, "no-such-ref-xyz");
+        } catch (const GitException &) {
+            threw = true;
+        }
+        QVERIFY(threw);
+        QVERIFY(!git.run({"rev-parse", "--verify", "ab-bad"}, m_work).ok());
+
+        // Restore fixture state for later tests.
+        run({"checkout", "-q", "main"});
+        run({"branch", "-D", "ab-feature", "ab-from-feature", "ab-from-head",
+             "ab-from-head-explicit", "ab-from-current", "ab-co-feature",
+             "ab-head-now"});
+    }
+
     void cleanupTestCase() {
         delete m_tmp;
     }

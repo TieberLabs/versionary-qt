@@ -26,7 +26,7 @@ signals:
     void busyChanged(bool busy);
     void pullRequested();
     void pushRequested();
-    void addBranchRequested();
+    void addBranchRequested(const QString &baseRef = QString());
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
