@@ -1,0 +1,15 @@
+name: Runner smoke test
+on:
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: [self-hosted, local-deploy]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Environment check
+        run: |
+          echo "host: $(hostname)  user: $(whoami) uid=$(id -u)"
+          git --version
+          docker compose version | head -1
+          docker ps --format '{{.Names}}' | head -3
+          echo "SMOKE OK"
