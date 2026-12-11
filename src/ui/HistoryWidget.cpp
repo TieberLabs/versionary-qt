@@ -5,6 +5,7 @@
 #include "RepoManager.h"
 #include "SideBySideViewer.h"
 #include "git/DiffPatch.h"
+#include "core/SigningStore.h"
 #include "git/GitService.h"
 #include "models/CommitGraph.h"
 #include "models/CommitLogModel.h"
@@ -413,11 +414,19 @@ void HistoryWidget::loadDetails(const QString &oid) {
             emit busyChanged(false);
             if (path != m_repos->selectedPath() || oid != m_selectedOid)
                 return; // stale details for another repo/commit
-            QString header = QString("%1\n%2 <%3>  %4\n%5\n\n%6")
+            QString signatureLine;
+            if (!d.signatureStatus.isEmpty()) {
+                signatureLine = QString("\n\nSignature: %1 (%2)\nSigner: %3 %4")
+                                    .arg(d.isVerified() ? "verified" : "not verified",
+                                         d.signatureStatus,
+                                         d.signerName.isEmpty() ? "unknown" : d.signerName,
+                                         d.signerKey);
+            }
+            QString header = QString("%1\n%2 <%3>  %4\n%5\n\n%6%7")
                                  .arg(d.oid, d.author.name, d.author.email,
                                       QDateTime::fromSecsSinceEpoch(d.author.timestamp)
                                           .toString("yyyy-MM-dd hh:mm"),
-                                      d.decorations.join(", "), d.body);
+                                      d.decorations.join(", "), d.body, signatureLine);
             m_details->setPlainText(header.trimmed());
             m_files->clear();
             for (const CommitFileChange &f : d.files) {
@@ -473,8 +482,18 @@ void HistoryWidget::createTagForSelected() {
     if (name.trimmed().isEmpty())
         return;
     const QString oid = m_selectedOid;
+    // Offer signing when the repo (or global config) has a key; otherwise
+    // the tag stays lightweight, exactly as before.
+    const SigningStore signing;
+    bool sign = false;
+    if (signing.read(m_repos->selectedPath()).isConfigured()) {
+        sign = QMessageBox::question(
+                   this, "Create Tag", "Sign this tag?",
+                   QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+               == QMessageBox::Yes;
+    }
     runBackgroundVoid(
-        this, [this, oid, name] { m_git->createTag(name.trimmed(), oid); },
+        this, [this, oid, name, sign] { m_git->createTag(name.trimmed(), oid, sign); },
         [this] {
             emit statusMessage("Tag created.", false);
             refresh();

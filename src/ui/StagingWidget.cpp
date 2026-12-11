@@ -1,4 +1,6 @@
 #include "StagingWidget.h"
+
+#include "core/SigningStore.h"
 #include "AsyncHelper.h"
 #include "BlameDialog.h"
 #include "ConflictDialog.h"
@@ -168,12 +170,20 @@ StagingWidget::StagingWidget(GitService *git, RepoManager *repos, QWidget *paren
     loadMessageHistory();
     m_amendBox = new QCheckBox("Amend", right);
     m_amendBox->setToolTip("Amend the last commit instead of creating a new one");
+    m_signBox = new QCheckBox("Sign commit", right);
+    m_signBox->setChecked(false);
+    connect(m_signBox, &QCheckBox::toggled, this, [this](bool) { m_signOverride = true; });
+    m_signLabel = new QLabel(right);
+    m_signLabel->setProperty("class", "muted");
+    m_signLabel->setText("Unsigned");
     auto *commitBtn = new QPushButton("Commit", right);
     commitBtn->setProperty("class", "primary");
     auto *undoBtn = new QPushButton("Undo", right);
     undoBtn->setToolTip("Undo the last commit (keeps changes staged)");
     commitRow->addWidget(m_message, 1);
     commitRow->addWidget(m_amendBox);
+    commitRow->addWidget(m_signBox);
+    commitRow->addWidget(m_signLabel);
     commitRow->addWidget(commitBtn);
     commitRow->addWidget(undoBtn);
     rightLayout->addLayout(commitRow);
@@ -263,6 +273,14 @@ StagingWidget::StagingWidget(GitService *git, RepoManager *repos, QWidget *paren
 }
 
 void StagingWidget::refresh() {
+    const QString path = m_repos->selectedPath();
+    if (path != m_signRepo) {
+        // Repository switched: the per-commit override no longer applies.
+        m_signRepo = path;
+        m_signOverride = false;
+    }
+    if (!path.isEmpty())
+        refreshSigningState();
     m_currentFile.clear();
     m_diff->setDiff({});
     m_sideDiff->setDiff({});
@@ -406,6 +424,7 @@ void StagingWidget::loadChanges() {
             emit busyChanged(false);
             if (path != m_repos->selectedPath())
                 return; // user switched repos while loading
+            refreshSigningState();
             const auto &[changes, staged, opState, conflicts, submodules, untracked] = res;
             m_opState = opState;
             m_conflicts = conflicts;
@@ -881,9 +900,56 @@ void StagingWidget::resetSubmodulesChecked(const QStringList &subs,
         });
 }
 
+void StagingWidget::refreshSigningState() {
+    if (!m_signBox || !m_signLabel)
+        return;
+    const SigningSettings settings = m_signing.read(m_git->repoPath());
+    const QList<SigningKey> keys = m_signing.detectKeys(m_git->repoPath());
+    bool keyAvailable = false;
+    for (const SigningKey &key : keys) {
+        if (settings.keyId.isEmpty() || key.id == settings.keyId || key.path == settings.keyId ||
+            key.label.contains(settings.keyId, Qt::CaseInsensitive)) {
+            keyAvailable = true;
+            break;
+        }
+    }
+    const bool configured = settings.isConfigured();
+    const QString keyName = settings.keyId.isEmpty()
+                                ? QString()
+                                : (settings.keyId.left(12) + (settings.keyId.size() > 12 ? "…" : ""));
+    const QString method = settings.format == "ssh" ? "SSH" : "GPG";
+
+    if (configured) {
+        bool wantChecked = settings.enabled && keyAvailable;
+        if (m_signOverride)
+            wantChecked = m_signBox->isChecked() && keyAvailable;
+        const QSignalBlocker block(m_signBox);
+        m_signBox->setChecked(wantChecked);
+        m_signBox->setEnabled(keyAvailable);
+        m_signLabel->setText(keyAvailable ? QString("%1 %2").arg(method, keyName)
+                                         : "Key not found");
+        m_signBox->setToolTip(keyAvailable
+                                 ? QString("Sign this commit with %1 (%2)")
+                                       .arg(method, settings.keyId)
+                                 : "Signing is configured but the key is not available. "
+                                   "Open Settings → Commit signing to pick a key.");
+    } else {
+        // Nothing configured: keep commits unsigned and make the user pick a
+        // key in Settings rather than guessing one for `git commit -S`.
+        const QSignalBlocker block(m_signBox);
+        m_signBox->setChecked(false);
+        m_signBox->setEnabled(false);
+        m_signLabel->setText(keys.isEmpty() ? "No signing key" : "Unsigned");
+        m_signBox->setToolTip(
+            "No signing key configured. Open Settings → Commit signing to choose a GPG "
+            "or SSH key.");
+    }
+}
+
 void StagingWidget::doCommit() {
     const QString msg = m_message->currentText().trimmed();
     const bool amend = m_amendBox && m_amendBox->isChecked();
+    const bool sign = m_signBox && m_signBox->isChecked();
     if (msg.isEmpty() && !amend) {
         emit statusMessage("Please enter a commit message", true);
         return;
@@ -898,11 +964,11 @@ void StagingWidget::doCommit() {
         return;
     emit busyChanged(true);
     runBackgroundVoid(
-        this, [this, msg, amend] {
+        this, [this, msg, amend, sign] {
             if (amend)
-                m_git->amend(msg);
+                m_git->amend(msg, sign);
             else
-                m_git->commit(msg);
+                m_git->commit(msg, sign);
         },
         [this, msg] {
             emit busyChanged(false);

@@ -30,6 +30,11 @@ CommitInfo parseLogRecord(const QString &rec) {
     c.author.email = f.at(3);
     c.author.timestamp = f.at(4).toLongLong();
     c.decorations = f.at(6).split(", ", Qt::SkipEmptyParts);
+    // Signature state (git >= 2.10). %G?: G good, B bad, U good/unknown
+    // validity, N unsigned, E missing key. %GS/%GK are the signer and key id.
+    c.signatureStatus = f.value(7);
+    c.signerName = f.value(8);
+    c.signerKey = f.value(9);
     return c;
 }
 } // namespace
@@ -39,7 +44,8 @@ QList<CommitInfo> GitService::commitLog(int skip, int limit, const QString &ref,
     requireRepo();
     const int bounded = qBound(1, limit, 500);
     QStringList args = {"log", "--decorate=short",
-                        "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D%x1e",
+                        "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%D"
+                        "%x1f%G?%x1f%GS%x1f%GK%x1e",
                         "--max-count", QString::number(bounded)};
     if (all)
         args << "--all";
@@ -71,7 +77,8 @@ CommitDetails GitService::commitDetails(const QString &oid) {
         throw GitException("That commit could not be found. Refresh and try again.");
     const GitResult head =
         m_git.run({"show", "--no-color", "--decorate=short",
-                   "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%B%x1f%D", "-s", rev},
+                   "--pretty=format:%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%B%x1f%D"
+                   "%x1f%G?%x1f%GS%x1f%GK", "-s", rev},
                   m_repo);
     if (!head.ok())
         throw GitException(formatGitError(head));
@@ -84,6 +91,9 @@ CommitDetails GitService::commitDetails(const QString &oid) {
     d.author.timestamp = f.value(4).toLongLong();
     d.body = f.value(5);
     d.decorations = f.value(6).split(", ", Qt::SkipEmptyParts);
+    d.signatureStatus = f.value(7);
+    d.signerName = f.value(8);
+    d.signerKey = f.value(9);
     const GitResult files =
         m_git.run({"show", "--name-status", "--pretty=format:", "-m", rev}, m_repo);
     if (files.ok()) {

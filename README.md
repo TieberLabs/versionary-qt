@@ -38,8 +38,39 @@ Requires `git` on PATH.
 - Submodules: list, reset to recorded commit, auto sync on fetch/pull/clone
 - OAuth login for GitHub, Bitbucket, and GitLab (works out of the box in
   official builds), global + per-repo SSH keys, ssh-agent detection
-- Git identity management, system/light/dark themes, onboarding wizard,
+- Git identity management, commit and tag signing (GPG/SSH) with a key
+  management UI, system/light/dark themes, onboarding wizard,
   quick-open (`Ctrl+P`), layout persistence
+
+## Commit signing
+
+Versionary can sign commits and tags for you, so GitHub/GitLab show a
+Verified badge. Signing is opt-in and per-repo or global, exactly like
+git's own configuration: unsigned repos and commits keep working as before.
+
+**Setup:** Settings → Commit signing → choose a scope (Global or This
+repository), a method (GPG/OpenPGP or SSH key), and a key. The key list is
+detected from your GPG secret keyring and `~/.ssh` (plus any key already
+configured in git). For SSH signing, set the allowed signers file (default
+`~/.ssh/allowed_signers`) and add a line per key, e.g.
+`you@example.com ssh-ed25519 AAAA...`. Press **Test signing** to create a
+throwaway commit and verify it before you rely on it.
+
+**Committing:** the Changes tab has a **Sign commit** checkbox. It is
+checked by default once signing is configured for the repo, and disabled
+when the configured key is unavailable. Signed commits are created with
+`git commit -S`; signed tags are annotated (`git tag -s -m ...`). If
+passphrase prompting fails (no pinentry/agent), the error explains what to
+fix instead of dumping gpg output.
+
+**History:** signed commits show a Verified badge (bad signatures show Bad
+signature, unsigned ones Unverified); the details pane shows the signer and
+key id. GitHub verifies the same signatures once the public key is registered
+to your account (or added to the repository's allowed signers for SSH keys).
+
+GPG needs `gpg` and a working pinentry/gpg-agent; SSH signing needs an ssh key
+(private key or ssh-agent) and, for local verification, the allowed signers
+file.
 
 ## Build from source
 

@@ -2,6 +2,7 @@
 #include "core/AppConfig.h"
 #include "core/AuthStore.h"
 #include "core/IdentityStore.h"
+#include "core/SigningStore.h"
 #include "core/SshStore.h"
 #include "net/ApiClient.h"
 #include "net/OAuthClient.h"
@@ -20,6 +21,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QTabWidget>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -57,15 +59,18 @@ SettingsDialog::SettingsDialog(AuthStore *auth, ApiClient *api, IdentityStore *i
     auto *identityTab = new QWidget(tabs);
     auto *accountsTab = new QWidget(tabs);
     auto *sshTab = new QWidget(tabs);
+    auto *signingTab = new QWidget(tabs);
     auto *themeTab = new QWidget(tabs);
     tabs->addTab(identityTab, "Identity");
     tabs->addTab(accountsTab, "Accounts");
     tabs->addTab(sshTab, "SSH");
+    tabs->addTab(signingTab, "Commit signing");
     tabs->addTab(themeTab, "Theme");
 
     setupIdentityTab(identityTab);
     setupAccountsTab(accountsTab);
     setupSshTab(sshTab);
+    setupSigningTab(signingTab);
     setupThemeTab(themeTab);
 
     auto *close = new QDialogButtonBox(QDialogButtonBox::Close, this);
@@ -290,6 +295,179 @@ void SettingsDialog::saveSshKey(bool repoScope, const QString &path) {
         m_ssh->setRepoKeyPath(m_repoPath, path.trimmed());
     }
     refreshStatuses();
+}
+
+void SettingsDialog::setupSigningTab(QWidget *tab) {
+    auto *layout = new QVBoxLayout(tab);
+    auto *form = new QFormLayout;
+
+    m_signScope = new QComboBox(tab);
+    m_signScope->addItem("Global (~/.gitconfig)", "global");
+    if (!m_repoPath.isEmpty())
+        m_signScope->addItem("This repository", "repo");
+    // With a repository open, edit that repo's effective config first.
+    m_signScope->setCurrentIndex(m_repoPath.isEmpty() ? 0 : 1);
+    form->addRow("Scope:", m_signScope);
+
+    m_signFormat = new QComboBox(tab);
+    m_signFormat->addItem("Don't sign", "");
+    m_signFormat->addItem("GPG (OpenPGP)", "openpgp");
+    m_signFormat->addItem("SSH key", "ssh");
+    form->addRow("Signing method:", m_signFormat);
+
+    m_signKey = new QComboBox(tab);
+    auto *refreshKeys = new QPushButton("Refresh", tab);
+    connect(refreshKeys, &QPushButton::clicked, this, [this] {
+        reloadSigning();
+        saveSigning();
+    });
+    auto *keyRow = new QWidget(tab);
+    auto *keyLayout = new QHBoxLayout(keyRow);
+    keyLayout->setContentsMargins(0, 0, 0, 0);
+    keyLayout->addWidget(m_signKey, 1);
+    keyLayout->addWidget(refreshKeys);
+    form->addRow("Key:", keyRow);
+
+    m_signAllowed = new QLineEdit(tab);
+    m_signAllowed->setEnabled(false);
+    auto *browseAllowed = new QPushButton("Browse", tab);
+    connect(browseAllowed, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, "Allowed signers file", QDir::homePath(), "Text files (*.txt);;All files (*)");
+        if (!path.isEmpty()) {
+            m_signAllowed->setText(path);
+            saveSigning();
+        }
+    });
+    auto *allowedRow = new QWidget(tab);
+    auto *allowedLayout = new QHBoxLayout(allowedRow);
+    allowedLayout->setContentsMargins(0, 0, 0, 0);
+    allowedLayout->addWidget(m_signAllowed, 1);
+    allowedLayout->addWidget(browseAllowed);
+    form->addRow("Allowed signers file:", allowedRow);
+
+    m_signStatus = new QLabel(tab);
+    m_signStatus->setProperty("class", "muted");
+    m_signStatus->setWordWrap(true);
+    form->addRow("", m_signStatus);
+
+    layout->addLayout(form);
+
+    auto *hint = new QLabel(
+        "GitHub shows a Verified badge when the commit is signed with a key registered "
+        "to your account (GPG key or SSH signing key). Per-repo settings write git's "
+        "local config, so unsigned repos stay untouched.",
+        tab);
+    hint->setProperty("class", "muted");
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    m_signTest = new QPushButton("Test signing", tab);
+    connect(m_signTest, &QPushButton::clicked, this, &SettingsDialog::testSigning);
+    layout->addWidget(m_signTest);
+
+    m_signResult = new QLabel(tab);
+    m_signResult->setWordWrap(true);
+    layout->addWidget(m_signResult);
+
+    layout->addStretch();
+
+    m_signTimer = new QTimer(this);
+    m_signTimer->setSingleShot(true);
+    m_signTimer->setInterval(400);
+    connect(m_signTimer, &QTimer::timeout, this, &SettingsDialog::saveSigning);
+
+    connect(m_signScope, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { reloadSigning(); });
+    connect(m_signFormat, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int i) {
+                m_signAllowed->setEnabled(m_signFormat->itemData(i).toString() == "ssh");
+                m_signTimer->start();
+            });
+    connect(m_signKey, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { m_signTimer->start(); });
+    connect(m_signAllowed, &QLineEdit::editingFinished, this, [this] {
+        if (m_signFormat->currentData().toString() == "ssh")
+            m_signTimer->start();
+    });
+
+    reloadSigning();
+}
+
+void SettingsDialog::reloadSigning() {
+    if (!m_signScope || !m_signFormat || !m_signKey)
+        return;
+    const bool global = m_signScope->currentData().toString() == "global";
+    const SigningSettings s = m_signing.read(global ? QString() : m_repoPath);
+
+    const QSignalBlocker blockFormat(m_signFormat);
+    const QSignalBlocker blockKey(m_signKey);
+    m_signFormat->blockSignals(true);
+    int formatIndex = m_signFormat->findData(s.format);
+    m_signFormat->setCurrentIndex(formatIndex < 0 ? 0 : formatIndex);
+    m_signFormat->blockSignals(false);
+
+    const QList<SigningKey> keys = m_signing.detectKeys(global ? QString() : m_repoPath);
+    m_signKey->clear();
+    for (const SigningKey &key : keys)
+        m_signKey->addItem(key.label, key.id);
+    if (!s.keyId.isEmpty() && m_signKey->findData(s.keyId) < 0)
+        m_signKey->addItem(s.keyId, s.keyId);
+    const int keyIndex = m_signKey->findData(s.keyId);
+    m_signKey->setCurrentIndex(keyIndex < 0 ? 0 : keyIndex);
+
+    m_signAllowed->setEnabled(s.format == "ssh");
+    m_signAllowed->setText(s.allowedSignersFile);
+
+    if (!s.isConfigured()) {
+        m_signStatus->setText("No signing key configured — commits will be unsigned.");
+    } else {
+        m_signStatus->setText(QString(
+            "Signing: %1 (%2). Allowed signers: %3")
+                                  .arg(s.format == "ssh" ? "SSH" : "GPG",
+                                       s.keyId,
+                                       s.allowedSignersFile.isEmpty() ? "not set" : s.allowedSignersFile));
+    }
+}
+
+SigningSettings SettingsDialog::currentSigningSettings() const {
+    SigningSettings s;
+    s.format = m_signFormat->currentData().toString();
+    s.enabled = !s.format.isEmpty();
+    s.keyId = m_signKey->currentData().toString();
+    s.allowedSignersFile = m_signAllowed->text().trimmed();
+    if (s.format == "ssh" && s.allowedSignersFile.isEmpty())
+        s.allowedSignersFile = QStandardPaths::HomeLocation + "/.ssh/allowed_signers";
+    return s;
+}
+
+void SettingsDialog::saveSigning() {
+    if (!m_signScope || !m_signFormat || !m_signKey)
+        return;
+    const bool global = m_signScope->currentData().toString() == "global";
+    const SigningSettings s = currentSigningSettings();
+    QString error;
+    if (m_signing.write(global ? QString() : m_repoPath, s, global, &error)) {
+        m_signResult->setText(QString("Saved to %1 git config ✓")
+                                  .arg(global ? QString("global") : QString("repository")));
+    } else {
+        m_signResult->setText("Save failed: " + error);
+    }
+    reloadSigning();
+}
+
+void SettingsDialog::testSigning() {
+    if (!m_signFormat || !m_signKey)
+        return;
+    const SigningSettings s = currentSigningSettings();
+    if (!s.isConfigured()) {
+        m_signResult->setText("Choose a signing method and key first.");
+        return;
+    }
+    m_signTest->setEnabled(false);
+    const auto result = m_signing.test(QString(), s);
+    m_signResult->setText((result.ok ? "✓ " : "✗ ") + result.message);
+    m_signTest->setEnabled(true);
 }
 
 void SettingsDialog::setupThemeTab(QWidget *tab) {

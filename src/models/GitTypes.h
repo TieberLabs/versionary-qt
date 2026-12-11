@@ -17,6 +17,25 @@ struct CommitInfo {
     QStringList parents;
     CommitAuthor author;
     QStringList decorations;
+    // Signature state from git log --format=%G? (G good, B bad, U good but
+    // untrusted, N unsigned, E missing key). Empty when unknown.
+    QString signatureStatus;
+    QString signerName; // %GS
+    QString signerKey;  // %GK
+
+    bool hasSignature() const { return !signatureStatus.isEmpty() && signatureStatus != 'N'; }
+    bool isVerified() const { return signatureStatus == 'G' || signatureStatus == 'U'; }
+    QString signatureLabel() const {
+        if (signatureStatus.isEmpty())
+            return {};
+        if (isVerified())
+            return "Verified";
+        if (signatureStatus == 'B')
+            return "Bad signature";
+        if (signatureStatus == 'E')
+            return "Signature unverifiable";
+        return "Unverified";
+    }
 
     QString dateString() const {
         return QDateTime::fromSecsSinceEpoch(author.timestamp).toString("yyyy-MM-dd hh:mm");
@@ -36,6 +55,12 @@ struct CommitDetails {
     QString body;
     QStringList decorations;
     QList<CommitFileChange> files;
+    QString signatureStatus;
+    QString signerName;
+    QString signerKey;
+
+    bool hasSignature() const { return !signatureStatus.isEmpty() && signatureStatus != 'N'; }
+    bool isVerified() const { return signatureStatus == 'G' || signatureStatus == 'U'; }
 };
 
 struct HeadState {

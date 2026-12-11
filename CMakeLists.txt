@@ -41,6 +41,8 @@ add_library(versionary_core STATIC
     src/core/SshStore.h
     src/core/IdentityStore.cpp
     src/core/IdentityStore.h
+    src/core/SigningStore.cpp
+    src/core/SigningStore.h
     src/git/RemoteUtils.cpp
     src/git/RemoteUtils.h
     src/git/GitError.cpp

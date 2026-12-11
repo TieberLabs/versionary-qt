@@ -1,4 +1,6 @@
 #include "GitService.h"
+
+#include "core/SigningStore.h"
 #include "git/StashUtils.h"
 
 #include <QDir>
@@ -77,11 +79,22 @@ void GitService::mergeContinue() {
         throw GitException(formatGitError(r));
 }
 
-void GitService::amend(const QString &message) {
+void GitService::amend(const QString &message, bool sign) {
+    QStringList args{"commit", "--amend"};
     if (message.trimmed().isEmpty())
-        runOrThrow({"commit", "--amend", "--no-edit"});
+        args << "--no-edit";
     else
-        runOrThrow({"commit", "--amend", "-m", message});
+        args << "-m" << message;
+    if (sign)
+        args << "-S";
+    const GitResult r = m_git.run(args, m_repo);
+    if (!r.ok()) {
+        if (sign) {
+            const SigningStore signing;
+            throw GitException(SigningStore::friendlyError(r.stderrText, signing.read(m_repo)));
+        }
+        throw GitException(formatGitError(r));
+    }
 }
 
 void GitService::undoLastCommit() {

@@ -5,6 +5,8 @@
 #include <QSet>
 #include <QWidget>
 
+#include "core/SigningStore.h"
+
 class DiffViewer;
 class GitService;
 class QCheckBox;
@@ -50,6 +52,7 @@ private slots:
     void stageAll();
     void discardChecked();
     void doCommit();
+    void refreshSigningState();
     void stageSelectedLines();
     void discardSelectedLines();
     void unstageSelectedLines();
@@ -96,6 +99,11 @@ private:
     QPushButton *m_discardFileBtn = nullptr;
     QComboBox *m_message;
     class QCheckBox *m_amendBox = nullptr;
+    class QCheckBox *m_signBox = nullptr;
+    class QLabel *m_signLabel = nullptr;
+    SigningStore m_signing;
+    bool m_signOverride = false;
+    QString m_signRepo;
     QWidget *m_conflictBar = nullptr;
     QLabel *m_conflictLabel = nullptr;
     QPushButton *m_continueBtn = nullptr;

@@ -66,8 +66,8 @@ public:
     void stageFile(const QString &file);
     void unstageFile(const QString &file);
     void discardFile(const QString &file);
-    QString commit(const QString &message);
-    void createTag(const QString &name, const QString &oid = {});
+    QString commit(const QString &message, bool sign = false);
+    void createTag(const QString &name, const QString &oid = {}, bool sign = false);
     void stageLines(const QString &file, const QSet<int> &selected, const QString &diffText);
     void discardLines(const QString &file, const QSet<int> &selected, const QString &diffText);
     void unstageLines(const QString &file, const QSet<int> &selected, const QString &diffText);
@@ -126,7 +126,7 @@ public:
     void markResolved(const QString &file);
     void mergeAbort();
     void mergeContinue();
-    void amend(const QString &message);
+    void amend(const QString &message, bool sign = false);
     void undoLastCommit();
     void cherryPick(const QString &oid);
     void cherryPickAbort();

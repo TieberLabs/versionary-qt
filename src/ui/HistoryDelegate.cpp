@@ -163,7 +163,24 @@ void HistoryDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
     QFont monoFont("monospace");
     monoFont.setPointSize(smallFont.pointSize());
 
-    const QList<Badge> badges = refBadges(c.decorations);
+    QList<Badge> badges = refBadges(c.decorations);
+    if (!c.signatureStatus.isEmpty()) {
+        QColor bg, fg;
+        if (c.isVerified()) {
+            bg = "#e8f5e9";
+            fg = "#2e7d32";
+        } else if (c.signatureStatus == 'B') {
+            bg = "#ffebee";
+            fg = "#c62828";
+        } else if (c.signatureStatus == 'E') {
+            bg = "#fff8e1";
+            fg = "#ef6c00";
+        } else {
+            bg = "#eceff1";
+            fg = "#546e7a";
+        }
+        badges.append(Badge{c.signatureLabel(), bg, fg});
+    }
     QFontMetrics badgeFm(badgeFont);
 
     // Line 1: subject only, full width.

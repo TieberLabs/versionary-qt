@@ -3,6 +3,8 @@
 #include <QDialog>
 #include <QMap>
 
+#include "core/SigningStore.h"
+
 class AuthStore;
 class ApiClient;
 class IdentityStore;
@@ -28,6 +30,10 @@ private slots:
     void browseSshKey(bool repoScope);
     void saveSshKey(bool repoScope, const QString &path);
     void refreshStatuses();
+    void reloadSigning();
+    void saveSigning();
+    void testSigning();
+    SigningSettings currentSigningSettings() const;
 
 private:
     struct ProviderRow {
@@ -41,6 +47,7 @@ private:
     void setupIdentityTab(QWidget *tab);
     void setupAccountsTab(QWidget *tab);
     void setupSshTab(QWidget *tab);
+    void setupSigningTab(QWidget *tab);
     void setupThemeTab(QWidget *tab);
 
     AuthStore *m_auth;
@@ -60,4 +67,14 @@ private:
     class QLineEdit *m_repoKey = nullptr;
     class QLabel *m_agentLabel = nullptr;
     QTimer *m_identityTimer = nullptr;
+
+    class QComboBox *m_signScope = nullptr;
+    class QComboBox *m_signFormat = nullptr;
+    class QComboBox *m_signKey = nullptr;
+    class QLineEdit *m_signAllowed = nullptr;
+    class QLabel *m_signStatus = nullptr;
+    class QLabel *m_signResult = nullptr;
+    class QPushButton *m_signTest = nullptr;
+    SigningStore m_signing;
+    QTimer *m_signTimer = nullptr;
 };

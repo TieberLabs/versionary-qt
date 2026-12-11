@@ -1,4 +1,6 @@
 #include "GitService.h"
+
+#include "core/SigningStore.h"
 #include "AuthPlanner.h"
 #include "DiffPatch.h"
 #include "RemoteUtils.h"
@@ -399,18 +401,45 @@ void GitService::discardFile(const QString &file) {
         runOrThrow({"checkout", "--", file});
 }
 
-QString GitService::commit(const QString &message) {
-    const GitResult r = runOrThrow({"commit", "-m", message});
+QString GitService::commit(const QString &message, bool sign) {
+    QStringList args{"commit"};
+    if (sign)
+        args << "-S";
+    args << "-m" << message;
+    const GitResult r = m_git.run(args, m_repo);
+    if (!r.ok()) {
+        if (sign) {
+            // Pinentry/agent failures must read as actionable advice, not a
+            // wall of gpg noise.
+            const SigningStore signing;
+            throw GitException(SigningStore::friendlyError(r.stderrText, signing.read(m_repo)));
+        }
+        throw GitException(formatGitError(r));
+    }
     return r.stdoutText;
 }
 
-void GitService::createTag(const QString &name, const QString &oid) {
+void GitService::createTag(const QString &name, const QString &oid, bool sign) {
     const QString tag = name.trimmed();
     if (tag.isEmpty())
         throw GitException("Tag name is required.");
     const QString target = oid.trimmed().isEmpty() ? "HEAD" : oid.trimmed();
     runOrThrow({"check-ref-format", "--allow-onelevel", "refs/tags/" + tag});
-    runOrThrow({"tag", tag, target});
+    QStringList args{"tag"};
+    if (sign) {
+        // -s creates an annotated tag; a lightweight tag cannot be signed,
+        // and annotated tags need a message.
+        args << "-s" << "-m" << ("Versionary tag " + tag);
+    }
+    args << tag << target;
+    const GitResult r = m_git.run(args, m_repo);
+    if (!r.ok()) {
+        if (sign) {
+            const SigningStore signing;
+            throw GitException(SigningStore::friendlyError(r.stderrText, signing.read(m_repo)));
+        }
+        throw GitException(formatGitError(r));
+    }
 }
 
 void GitService::stageLines(const QString &file, const QSet<int> &selected,
