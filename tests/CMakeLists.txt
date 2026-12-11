@@ -39,6 +39,7 @@ add_versionary_test(test_appconfig)
 add_versionary_test(test_diffhighlight)
 add_versionary_test(test_giterror)
 add_versionary_test(test_signing)
+add_versionary_test(test_history_graph)
 
 if(WIN32)
   # test_layout's splitter geometry assertions fail on Windows CI (see
