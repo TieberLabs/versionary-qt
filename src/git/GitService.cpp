@@ -29,7 +29,11 @@ struct GitService::TransportPlan {
 GitService::GitService(AuthStore *auth, SshStore *ssh, ApiClient *api, QObject *parent)
     : QObject(parent), m_auth(auth), m_ssh(ssh), m_api(api) {}
 
-void GitService::setRepoPath(const QString &path) { m_repo = path; }
+void GitService::setRepoPath(const QString &path) {
+    if (path != m_repo)
+        clearRebaseEditor(); // assets from the previous repo are stale
+    m_repo = path;
+}
 
 void GitService::requireRepo() const {
     if (m_repo.isEmpty())

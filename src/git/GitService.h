@@ -8,6 +8,7 @@
 
 #include <QObject>
 #include <QSet>
+#include <QTemporaryDir>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -139,7 +140,10 @@ public:
     void rebaseAbort();
     void rebaseContinue();
     void rebaseSkip();
-    // Interactive rebase: drive `git rebase -i` via GIT_SEQUENCE_EDITOR
+    // Interactive rebase: drive `git rebase -i` via GIT_SEQUENCE_EDITOR.
+    // A conflicted rebase stops mid-todo; rebaseContinue()/rebaseSkip() then
+    // keep applying the remaining entries, so the prepared reword messages
+    // survive until the rebase finishes or is aborted.
     void rebaseInteractive(const QString &upstream, const Rebase::TodoList &todoList);
     QString stashDiff(const QString &ref);
     QList<CommitInfo> fileLog(const QString &path, int limit = 100);
@@ -167,4 +171,20 @@ private:
     AuthStore *m_auth = nullptr;
     SshStore *m_ssh = nullptr;
     ApiClient *m_api = nullptr;
+
+    // Reword-editor assets for an in-progress interactive rebase: the helper
+    // script, the prepared msg_N files, and a `plan` file that maps each
+    // expected GIT_EDITOR invocation to an action (copy a prepared message or
+    // keep git's). git re-invokes GIT_EDITOR for the resolved commit after a
+    // conflict stop and for every pending reword/squash entry when the rebase
+    // is resumed with --continue/--skip, so these must outlive the
+    // rebaseInteractive() call. Cleared when the rebase finishes, is aborted,
+    // or the selected repo changes.
+    std::unique_ptr<QTemporaryDir> m_rebaseEditorDir;
+    QString m_rebaseEditorRepo;
+    Rebase::TodoList m_rebaseTodo; // todo of the live rebase (plan building)
+    QString rebaseEditorScriptPath() const; // empty when no assets are live
+    void clearRebaseEditor();
+    void writeRebaseEditorPlan(const QStringList &instructions);
+    void prepareRebaseEditorResume(bool skipStopped);
 };

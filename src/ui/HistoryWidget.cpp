@@ -1,5 +1,6 @@
 #include "HistoryWidget.h"
 #include "AsyncHelper.h"
+#include "ConflictDialog.h"
 #include "DiffViewer.h"
 #include "HistoryDelegate.h"
 #include "InteractiveRebaseDialog.h"
@@ -45,6 +46,18 @@ QString withConflictHint(const QString &e) {
         return e;
     return e + "\nResolve conflicts in Changes, then Continue.";
 }
+
+// Git state probed after a failed history operation: whether an operation is
+// in progress and which files it left conflicted.
+struct ConflictProbe {
+    OperationState state;
+    QStringList files;
+};
+
+// Git state after resuming a paused operation with its continue step.
+struct ContinueProbe {
+    OperationState state;
+};
 } // namespace
 
 HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *parent)
@@ -350,11 +363,10 @@ void HistoryWidget::cherryPickSelected() {
             emit branchesChanged();
             emit statusMessage("Cherry-picked " + oid.left(7), false);
         },
-        [this](const QString &e) {
-            emit busyChanged(false);
-            emit statusMessage(withConflictHint(e), true);
-            refresh();
-            emit branchesChanged();
+        [this, oid](const QString &e) {
+            offerConflictRecovery(e, [this, oid] {
+                emit statusMessage("Cherry-picked " + oid.left(7), false);
+            });
         });
 }
 
@@ -402,10 +414,9 @@ void HistoryWidget::rebaseOntoSelected() {
             emit statusMessage("Rebase complete.", false);
         },
         [this](const QString &e) {
-            emit busyChanged(false);
-            emit statusMessage(withConflictHint(e), true);
-            refresh();
-            emit branchesChanged();
+            offerConflictRecovery(e, [this] {
+                emit statusMessage("Rebase complete.", false);
+            });
         });
 }
 
@@ -643,11 +654,10 @@ void HistoryWidget::beginInteractiveRebase(const Rebase::TodoList &todo, const Q
             emit branchesChanged();
             showRebaseResult(baseOid, todo.size());
         },
-        [this](const QString &error) {
-            emit busyChanged(false);
-            refresh();
-            emit branchesChanged();
-            emit statusMessage(withConflictHint(error), true);
+        [this, baseOid, count = todo.size()](const QString &error) {
+            offerConflictRecovery(error, [this, baseOid, count] {
+                showRebaseResult(baseOid, count);
+            });
         });
 }
 
@@ -687,5 +697,99 @@ void HistoryWidget::pushAfterRebase() {
         [this](const QString &error) {
             emit busyChanged(false);
             emit statusMessage(error, true);
+        });
+}
+
+void HistoryWidget::offerConflictRecovery(const QString &error,
+                                          std::function<void()> onCompleted) {
+    // A history operation failed. If git is mid-operation (merge/cherry-pick/
+    // rebase) the failure is a conflict stop: surface the conflicted files in
+    // the existing ConflictDialog and chain the operation's continue step on
+    // resolution, looping until the operation completes or the user stops.
+    // Anything else is reported as a plain error.
+    emit busyChanged(true);
+    runBackground<ConflictProbe>(
+        this,
+        [this] {
+            ConflictProbe probe;
+            probe.state = m_git->operationState();
+            if (probe.state.active())
+                probe.files = m_git->conflictedFiles();
+            return probe;
+        },
+        [this, error, onCompleted](const ConflictProbe &probe) {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            if (!probe.state.active()) {
+                // Not a conflict stop (invalid todo, bad ref, ...).
+                emit statusMessage(withConflictHint(error), true);
+                return;
+            }
+            if (probe.files.isEmpty()) {
+                // Paused with nothing to resolve (e.g. an emptied commit):
+                // the Changes banner offers Continue/Skip/Abort.
+                emit statusMessage(
+                    tr("%1 is paused with no conflicted files — use Continue, "
+                       "Skip or Abort in Changes.")
+                        .arg(probe.state.actionName()),
+                    true);
+                return;
+            }
+            emit statusMessage(withConflictHint(error), true);
+            ConflictDialog dlg(m_git, probe.files, this);
+            connect(&dlg, &ConflictDialog::resolved, this,
+                    [this, onCompleted] { continueRecoveredOperation(onCompleted); });
+            dlg.exec();
+            if (dlg.result() == QDialog::Rejected)
+                emit statusMessage(
+                    tr("%1 is paused — resolve the remaining files in Changes, "
+                       "or Continue, Skip or Abort.")
+                        .arg(probe.state.actionName()),
+                    false);
+        },
+        [this, error](const QString &err) {
+            emit busyChanged(false);
+            emit statusMessage(err.isEmpty() ? error : err, true);
+        });
+}
+
+void HistoryWidget::continueRecoveredOperation(std::function<void()> onCompleted) {
+    // The user resolved every conflicted file in the ConflictDialog: resume
+    // the paused operation. A further conflict stop re-enters the recovery
+    // flow; once git has no operation left, report completion.
+    emit busyChanged(true);
+    runBackground<ContinueProbe>(
+        this,
+        [this] {
+            ContinueProbe probe;
+            const OperationState op = m_git->operationState();
+            if (op.merging)
+                m_git->mergeContinue();
+            else if (op.cherryPicking)
+                m_git->cherryPickContinue();
+            else if (op.rebasing)
+                m_git->rebaseContinue();
+            probe.state = m_git->operationState();
+            return probe;
+        },
+        [this, onCompleted](const ContinueProbe &probe) {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            if (!probe.state.active()) {
+                onCompleted();
+                return;
+            }
+            emit statusMessage(
+                tr("%1 is paused with no conflicted files — use Continue, "
+                   "Skip or Abort in Changes.")
+                    .arg(probe.state.actionName()),
+                true);
+        },
+        [this, onCompleted](const QString &err) {
+            // The continue step stopped again (most likely the next conflicted
+            // todo entry): re-probe and reopen the dialog if needed.
+            offerConflictRecovery(err, onCompleted);
         });
 }

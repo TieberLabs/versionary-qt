@@ -3,6 +3,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QHash>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
@@ -128,16 +129,45 @@ void GitService::rebaseOnto(const QString &upstream) {
 
 void GitService::rebaseAbort() {
     runOrThrow({"rebase", "--abort"});
+    clearRebaseEditor();
 }
 
 void GitService::rebaseContinue() {
-    const GitResult r = m_git.run({"rebase", "--continue"}, m_repo);
+    // Resuming a rebase runs GIT_EDITOR for the resolved commit and for every
+    // pending reword/squash todo entry. Rebuild the editor plan from the live
+    // sequencer state (the conflict stop shifts which invocation maps to which
+    // message), then reuse the assets prepared by rebaseInteractive() for this
+    // repo when they exist, or the pending rewords would be lost.
+    const QString script = rebaseEditorScriptPath();
+    GitResult r;
+    if (script.isEmpty()) {
+        r = m_git.run({"rebase", "--continue"}, m_repo);
+    } else {
+        prepareRebaseEditorResume(/*skipStopped=*/false);
+        QProcessEnvironment env;
+        env.insert("GIT_EDITOR", script);
+        r = m_git.run({"rebase", "--continue"}, m_repo, env, QByteArray(), 120000,
+                      /*allowEditors=*/true);
+    }
     if (!r.ok())
         throw GitException(formatGitError(r));
+    if (!operationState().rebasing)
+        clearRebaseEditor();
 }
 
 void GitService::rebaseSkip() {
-    runOrThrow({"rebase", "--skip"});
+    // Skip drops the stopped commit, so the plan starts at the remaining todo.
+    const QString script = rebaseEditorScriptPath();
+    if (script.isEmpty()) {
+        runOrThrow({"rebase", "--skip"});
+    } else {
+        prepareRebaseEditorResume(/*skipStopped=*/true);
+        QProcessEnvironment env;
+        env.insert("GIT_EDITOR", script);
+        runOrThrow({"rebase", "--skip"}, env, QByteArray(), /*allowEditors=*/true);
+    }
+    if (!operationState().rebasing)
+        clearRebaseEditor();
 }
 
 QString GitService::stashDiff(const QString &ref) {
@@ -244,13 +274,13 @@ void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoLi
             : validation.errorMessage);
     }
 
-    // git rebase -i runs GIT_EDITOR for reword (and squash). Supplying the
-    // new reword messages as a tiny helper script lets the GUI edit messages
-    // without a terminal: the script replaces the message file for every
-    // non-combination (reword) invocation, in todo order, and accepts git's
-    // default combination message for squash. Rewords without a prepared
-    // message keep the original (keep-marker semantics: no msg_N file).
-    QTemporaryDir editorDir;
+    // git rebase -i runs GIT_EDITOR for reword (and squash), and also for the
+    // resolved commit when a conflicted rebase is resumed. Supplying the new
+    // reword messages as a tiny helper script lets the GUI edit messages
+    // without a terminal: a `plan` file lists one instruction per expected
+    // invocation (copy:msg_N for a prepared reword, keep for everything else)
+    // and the script executes the plan line-by-line. Rewords without a
+    // prepared message keep the original (keep semantics).
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert("GIT_EDITOR", "true");
     bool needsRewordEditor = false;
@@ -261,33 +291,38 @@ void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoLi
         }
     }
     if (needsRewordEditor) {
-        if (!editorDir.isValid())
+        // Own the editor assets for the lifetime of the rebase: a conflict
+        // stop resumes later via rebaseContinue()/rebaseSkip(), which need
+        // the same helper script and msg_N files.
+        clearRebaseEditor();
+        auto editorDir = std::make_unique<QTemporaryDir>();
+        if (!editorDir->isValid())
             throw GitException("Failed to create a temporary directory for the reword editor");
-        const QString messagesDir = editorDir.filePath("messages");
+        const QString messagesDir = editorDir->filePath("messages");
         if (!QDir().mkpath(messagesDir))
             throw GitException("Failed to create a temporary directory for the reword messages");
 
-        const QString scriptPath = editorDir.filePath("edit-message.sh");
+        const QString scriptPath = editorDir->filePath("edit-message.sh");
         QFile scriptFile(scriptPath);
         if (!scriptFile.open(QIODevice::WriteOnly | QIODevice::Text))
             throw GitException("Failed to create the reword editor script");
         QTextStream scriptOut(&scriptFile);
+        // Plan-driven editor: each invocation consumes the next plan line.
+        // A plain slot counter cannot work because `--continue` after a
+        // conflict stop also edits the resolved commit's message, shifting
+        // every later reword onto the wrong commit.
         scriptOut << "#!/bin/sh\n"
                   << "msgfile=\"$1\"\n"
                   << "dir='" << messagesDir << "'\n"
                   << "n=$(cat \"$dir/count\" 2>/dev/null || echo 0)\n"
-                  << "if grep -q '^# This is a combination of' \"$msgfile\" 2>/dev/null; then\n"
-                  << "    # squash: keep git's combined default message, but still consume\n"
-                  << "    # an editor slot so a later reword doesn't reuse this index\n"
-                  << "    n=$((n + 1))\n"
-                  << "    printf '%s\\n' \"$n\" > \"$dir/count\"\n"
-                  << "    exit 0\n"
-                  << "fi\n"
-                  << "if [ -f \"$dir/msg_$n\" ]; then\n"
-                  << "    cp \"$dir/msg_$n\" \"$msgfile\"\n"
-                  << "fi\n"
-                  << "n=$((n + 1))\n"
-                  << "printf '%s\\n' \"$n\" > \"$dir/count\"\n"
+                  << "line=$(sed -n \"$((n + 1))p\" \"$dir/plan\" 2>/dev/null)\n"
+                  << "case \"$line\" in\n"
+                  << "    copy:*)\n"
+                  << "        src=\"$dir/${line#copy:}\"\n"
+                  << "        [ -f \"$src\" ] && cp \"$src\" \"$msgfile\"\n"
+                  << "        ;;\n"
+                  << "esac\n"
+                  << "printf '%s\\n' \"$((n + 1))\" > \"$dir/count\"\n"
                   << "exit 0\n";
         scriptFile.close();
         // Make the helper executable and point GIT_EDITOR at it directly:
@@ -298,14 +333,15 @@ void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoLi
         env.insert("GIT_EDITOR", scriptPath);
 
         int index = 0;
+        QStringList plan;
         for (const Rebase::TodoEntry &entry : todoList) {
             // Only reword/squash invoke the editor; fixup/pick/exec/etc. do not.
             if (entry.action != Rebase::Action::Reword &&
                 entry.action != Rebase::Action::Squash)
                 continue;
-            // Every editor-invoking entry consumes one slot. Squash consumes
-            // an index without a message so later rewords address the right
-            // msg_N file; an empty reword message keeps the original.
+            // Every editor-invoking entry gets exactly one plan line. Squash
+            // keeps git's combined default message; a reword replays its
+            // prepared message, or keeps the original when none was prepared.
             if (entry.action == Rebase::Action::Reword &&
                 !entry.rewordMessage.isEmpty()) {
                 const QString msgPath = messagesDir + "/msg_" + QString::number(index);
@@ -315,9 +351,16 @@ void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoLi
                 }
                 msg.write(entry.rewordMessage.toUtf8());
                 msg.close();
+                plan << QStringLiteral("copy:msg_") + QString::number(index);
+            } else {
+                plan << QStringLiteral("keep");
             }
             ++index;
         }
+        m_rebaseTodo = todoList;
+        m_rebaseEditorDir = std::move(editorDir);
+        m_rebaseEditorRepo = m_repo;
+        writeRebaseEditorPlan(plan);
     }
 
     // Generate the todo list text for GIT_SEQUENCE_EDITOR
@@ -351,4 +394,114 @@ void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoLi
     // runOrThrow throws on failure, so a non-zero rebase never falls through.
     runOrThrow({"rebase", "-i", upstream.trimmed()}, env, QByteArray(),
                /*allowEditors=*/true);
+    // Rebase completed without stopping: no pending editor invocations remain.
+    clearRebaseEditor();
+}
+
+QString GitService::rebaseEditorScriptPath() const {
+    if (!m_rebaseEditorDir || m_rebaseEditorRepo != m_repo)
+        return {};
+    const QString script = m_rebaseEditorDir->filePath("edit-message.sh");
+    return QFile::exists(script) ? script : QString();
+}
+
+void GitService::clearRebaseEditor() {
+    m_rebaseEditorDir.reset();
+    m_rebaseEditorRepo.clear();
+    m_rebaseTodo.clear();
+}
+
+void GitService::writeRebaseEditorPlan(const QStringList &instructions) {
+    if (!m_rebaseEditorDir)
+        return;
+    const QString messagesDir = m_rebaseEditorDir->filePath("messages");
+    QFile planFile(messagesDir + "/plan");
+    if (!planFile.open(QIODevice::WriteOnly | QIODevice::Text))
+        throw GitException("Failed to write the rebase editor plan");
+    QTextStream out(&planFile);
+    for (const QString &line : instructions)
+        out << line << '\n';
+    planFile.close();
+    // The plan is positional per invocation: restart the counter with it.
+    QFile countFile(messagesDir + "/count");
+    if (countFile.open(QIODevice::WriteOnly)) {
+        countFile.write("0");
+        countFile.close();
+    }
+}
+
+void GitService::prepareRebaseEditorResume(bool skipStopped) {
+    // After a conflict stop, `--continue` runs the editor for the resolved
+    // commit's message BEFORE the pending rewords; `--skip` drops the stopped
+    // commit. Rebuild the plan from the live sequencer state so every future
+    // invocation maps to exactly the right message (or none). An invocation
+    // with no plan line keeps git's message, so a miscount degrades safely.
+    const QString gitDir = GitRunner::resolveGitDir(m_repo);
+    if (!QFile::exists(gitDir + "/rebase-merge"))
+        return; // no sequencer state; git will report the error itself
+
+    // Map each todo entry that invokes the editor to its msg_N slot.
+    QHash<QString, int> slotOfOid;
+    int slot = 0;
+    for (const Rebase::TodoEntry &entry : m_rebaseTodo) {
+        if (entry.action == Rebase::Action::Reword ||
+            entry.action == Rebase::Action::Squash)
+            slotOfOid.insert(entry.oid, slot++);
+    }
+    auto planLineForReword = [this, &slotOfOid](const QString &sha) -> QString {
+        int index = -1;
+        for (auto it = slotOfOid.constBegin(); it != slotOfOid.constEnd(); ++it) {
+            // The sequencer writes full or abbreviated oids; match either way.
+            if (it.key() == sha || it.key().startsWith(sha) || sha.startsWith(it.key())) {
+                index = it.value();
+                break;
+            }
+        }
+        if (index < 0)
+            return QStringLiteral("keep");
+        const QString msgPath =
+            m_rebaseEditorDir->filePath("messages") + "/msg_" + QString::number(index);
+        return QFile::exists(msgPath)
+            ? QStringLiteral("copy:msg_") + QString::number(index)
+            : QStringLiteral("keep");
+    };
+
+    QStringList instructions;
+    if (!skipStopped) {
+        // The stopped entry is the last action recorded in `done`; resolving
+        // it on --continue commits through the editor. A reword replays its
+        // prepared message, everything else keeps git's message.
+        const QStringList doneLines =
+            readMarkerFile(m_repo, "rebase-merge/done").split('\n');
+        for (int i = doneLines.size() - 1; i >= 0; --i) {
+            const QString line = doneLines.at(i).trimmed();
+            if (line.isEmpty() || line.startsWith('#'))
+                continue;
+            const QStringList parts = line.split(' ', Qt::SkipEmptyParts);
+            if (parts.size() >= 2) {
+                if (parts.at(0) == QLatin1String("reword"))
+                    instructions << planLineForReword(parts.at(1));
+                else
+                    instructions << QStringLiteral("keep");
+            }
+            break;
+        }
+    }
+    // Remaining todo entries, in the order the sequencer will process them.
+    const QStringList todoLines =
+        readMarkerFile(m_repo, "rebase-merge/git-rebase-todo").split('\n');
+    for (const QString &raw : todoLines) {
+        const QString line = raw.trimmed();
+        if (line.isEmpty() || line.startsWith('#'))
+            continue;
+        const QStringList parts = line.split(' ', Qt::SkipEmptyParts);
+        if (parts.size() < 2)
+            continue;
+        if (parts.at(0) == QLatin1String("reword"))
+            instructions << planLineForReword(parts.at(1));
+        else if (parts.at(0) == QLatin1String("squash"))
+            instructions << QStringLiteral("keep");
+        // pick/fixup/drop/exec/label/reset/break do not invoke the editor.
+    }
+    writeRebaseEditorPlan(instructions);
 }
