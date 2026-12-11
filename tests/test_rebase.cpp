@@ -372,6 +372,88 @@ private slots:
         }
     }
 
+    // --- Coverage additions (t_581f6297): index recovery, invalid-entry
+    // --- serialization, and findRebaseBase edge cases ---
+
+    void applyModificationsRecoversOriginalIndexByOid() {
+        Rebase::TodoList original;
+        Rebase::TodoEntry e1; e1.action = Rebase::Action::Pick; e1.oid = "aaa"; e1.shortOid = "aaa"; e1.message = "First"; e1.originalIndex = 0;
+        Rebase::TodoEntry e2; e2.action = Rebase::Action::Pick; e2.oid = "bbb"; e2.shortOid = "bbb"; e2.message = "Second"; e2.originalIndex = 1;
+        original << e1 << e2;
+
+        // Entries produced by user edits may not carry an originalIndex yet;
+        // applyModifications must recover it by matching oids against the
+        // original list (the branch reorderCommits does not exercise, since
+        // it pre-sets indices on both sides).
+        Rebase::TodoList modified;
+        Rebase::TodoEntry m1; m1.action = Rebase::Action::Squash; m1.oid = "bbb"; m1.shortOid = "bbb"; m1.message = "Second"; m1.originalIndex = -1;
+        Rebase::TodoEntry m2; m2.action = Rebase::Action::Pick; m2.oid = "aaa"; m2.shortOid = "aaa"; m2.message = "First"; m2.originalIndex = -1;
+        modified << m1 << m2;
+
+        const Rebase::TodoList result = Rebase::applyModifications(original, modified);
+        QCOMPARE(result.size(), 2);
+        QCOMPARE(result[0].shortOid, QString("bbb"));
+        QCOMPARE(result[0].originalIndex, 1);
+        QCOMPARE(result[0].action, Rebase::Action::Squash);
+        QCOMPARE(result[1].shortOid, QString("aaa"));
+        QCOMPARE(result[1].originalIndex, 0);
+    }
+
+    void serializeSkipsInvalidEntries() {
+        Rebase::TodoList list;
+        Rebase::TodoEntry good; good.action = Rebase::Action::Pick; good.shortOid = "abc1234"; good.message = "First";
+        Rebase::TodoEntry missingOid; missingOid.action = Rebase::Action::Pick; missingOid.shortOid = ""; missingOid.message = "NoOidSubject";
+        Rebase::TodoEntry invalidAction; invalidAction.action = Rebase::Action::Invalid;
+        list << good << missingOid << invalidAction;
+
+        const QString text = Rebase::todoListToText(list);
+        QVERIFY(text.contains("pick abc1234 First"));
+        QVERIFY(!text.contains("NoOidSubject"));
+
+        // No non-comment line may be empty or malformed: exactly one command
+        // line survives, and it is the valid entry.
+        int commandLines = 0;
+        QString onlyCommand;
+        const QStringList all = text.split('\n', Qt::SkipEmptyParts);
+        for (const QString &line : all) {
+            if (line.startsWith('#')) continue;
+            ++commandLines;
+            onlyCommand = line;
+        }
+        QCOMPARE(commandLines, 1);
+        QCOMPARE(onlyCommand, QString("pick abc1234 First"));
+    }
+
+    void findRebaseBaseSkipsNonCommitEntries() {
+        QList<CommitInfo> allCommits;
+        CommitInfo c1; c1.oid = "aaaaaaa11111111111111111111111111111111"; c1.parents << "parent1";
+        allCommits << c1;
+
+        // break/exec/label lines carry no committish and must be skipped
+        // when locating the rebase base.
+        Rebase::TodoList list;
+        Rebase::TodoEntry brk; brk.action = Rebase::Action::Break;
+        Rebase::TodoEntry exe; exe.action = Rebase::Action::Exec; exe.execCommand = "make test";
+        Rebase::TodoEntry lbl; lbl.action = Rebase::Action::Label; lbl.label = "start";
+        Rebase::TodoEntry pick; pick.action = Rebase::Action::Pick; pick.oid = "aaaaaaa11111111111111111111111111111111"; pick.shortOid = "aaaaaaa"; pick.message = "First";
+        list << brk << exe << lbl << pick;
+
+        QCOMPARE(Rebase::findRebaseBase(list, allCommits), QString("parent1"));
+    }
+
+    void findRebaseBaseRootCommitReturnsEmpty() {
+        QList<CommitInfo> allCommits;
+        CommitInfo c1; c1.oid = "aaaaaaa11111111111111111111111111111111"; // root: no parents
+        allCommits << c1;
+
+        Rebase::TodoList list;
+        Rebase::TodoEntry pick; pick.action = Rebase::Action::Pick; pick.oid = "aaaaaaa11111111111111111111111111111111"; pick.shortOid = "aaaaaaa"; pick.message = "Root";
+        list << pick;
+
+        // Rebasing a root commit has no base — callers treat empty as "onto nothing".
+        QCOMPARE(Rebase::findRebaseBase(list, allCommits), QString());
+    }
+
 };
 
 QTEST_MAIN(TestRebaseSequence)
