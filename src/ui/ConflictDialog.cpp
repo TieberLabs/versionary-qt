@@ -1,4 +1,5 @@
 #include "ConflictDialog.h"
+#include "AsyncHelper.h"
 #include "git/GitService.h"
 #include "ui/ErrorDialog.h"
 
@@ -46,43 +47,40 @@ ConflictDialog::ConflictDialog(GitService *git, const QStringList &conflicted,
 }
 
 void ConflictDialog::refreshList() {
-    QStringList remaining;
-    try {
-        remaining = m_git->conflictedFiles();
-    } catch (const std::exception &e) {
-        ErrorDialog::showWarning(
-            this, "Resolve Conflicts",
-            QString::fromStdString(e.what()).trimmed());
-        return;
-    }
-    m_list->clear();
-    for (const QString &f : remaining) {
-        auto *item = new QListWidgetItem(f, m_list);
-        item->setData(Qt::UserRole, f);
-    }
-    if (!remaining.isEmpty())
-        m_list->setCurrentRow(0);
-    else {
-        emit resolved();
-        accept();
-    }
+    runBackground<QStringList>(
+        this, [this] { return m_git->conflictedFiles(); },
+        [this](const QStringList &remaining) {
+            m_list->clear();
+            for (const QString &f : remaining) {
+                auto *item = new QListWidgetItem(f, m_list);
+                item->setData(Qt::UserRole, f);
+            }
+            if (!remaining.isEmpty())
+                m_list->setCurrentRow(0);
+            else {
+                emit resolved();
+                accept();
+            }
+        },
+        [this](const QString &e) {
+            ErrorDialog::showWarning(this, "Resolve Conflicts", e);
+        });
 }
 
 void ConflictDialog::runOp(const QString &file, bool ours) {
     if (file.isEmpty())
         return;
-    try {
-        if (ours)
-            m_git->checkoutOurs(file);
-        else
-            m_git->checkoutTheirs(file);
-    } catch (const std::exception &e) {
-        ErrorDialog::showWarning(
-            this, "Resolve Conflicts",
-            QString::fromStdString(e.what()).trimmed());
-        return;
-    }
-    refreshList();
+    runBackgroundVoid(
+        this, [this, file, ours] {
+            if (ours)
+                m_git->checkoutOurs(file);
+            else
+                m_git->checkoutTheirs(file);
+        },
+        [this] { refreshList(); },
+        [this](const QString &e) {
+            ErrorDialog::showWarning(this, "Resolve Conflicts", e);
+        });
 }
 
 void ConflictDialog::useOurs(const QString &file) { runOp(file, true); }

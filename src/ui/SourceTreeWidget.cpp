@@ -267,11 +267,16 @@ void SourceTreeWidget::openSubmoduleAsRepo(const QString &relPath) {
 
 void SourceTreeWidget::checkoutBranch(const QString &branch) {
     emit busyChanged(true);
-    runBackgroundVoid(
-        this, [this, branch] { m_git->checkoutRef(branch); },
-        [this] {
+    // headState() is computed inside the worker so that the blocking
+    // `git branch --show-current` / `rev-parse` never run on the GUI thread.
+    runBackground<HeadState>(
+        this, [this, branch] {
+            m_git->checkoutRef(branch);
+            return m_git->headState();
+        },
+        [this](const HeadState &head) {
             emit busyChanged(false);
-            m_repos->setHeadState(m_git->headState());
+            m_repos->setHeadState(head);
             emit branchesChanged();
             refresh();
         },
@@ -283,11 +288,16 @@ void SourceTreeWidget::checkoutBranch(const QString &branch) {
 
 void SourceTreeWidget::mergeBranches(const QString &source, const QString &target) {
     emit busyChanged(true);
-    runBackgroundVoid(
-        this, [this, source, target] { m_git->mergeBranch(source, target); },
-        [this, source, target] {
+    // headState() is computed inside the worker so that the blocking
+    // `git branch --show-current` / `rev-parse` never run on the GUI thread.
+    runBackground<HeadState>(
+        this, [this, source, target] {
+            m_git->mergeBranch(source, target);
+            return m_git->headState();
+        },
+        [this, source, target](const HeadState &head) {
             emit busyChanged(false);
-            m_repos->setHeadState(m_git->headState());
+            m_repos->setHeadState(head);
             emit branchesChanged();
             emit statusMessage("Merged " + source + " into " + target, false);
         },
@@ -343,11 +353,16 @@ void SourceTreeWidget::deleteBranch(const QString &branch, bool remote) {
 
 void SourceTreeWidget::fastForward(const QString &branch) {
     emit busyChanged(true);
-    runBackgroundVoid(
-        this, [this, branch] { m_git->fastForwardBranch(branch); },
-        [this] {
+    // headState() is computed inside the worker so that the blocking
+    // `git branch --show-current` / `rev-parse` never run on the GUI thread.
+    runBackground<HeadState>(
+        this, [this, branch] {
+            m_git->fastForwardBranch(branch);
+            return m_git->headState();
+        },
+        [this](const HeadState &head) {
             emit busyChanged(false);
-            m_repos->setHeadState(m_git->headState());
+            m_repos->setHeadState(head);
             emit branchesChanged();
             refresh();
         },
@@ -366,11 +381,16 @@ void SourceTreeWidget::createPr(const QString &branch) {
 
 void SourceTreeWidget::checkoutCommit(const QString &oid) {
     emit busyChanged(true);
-    runBackgroundVoid(
-        this, [this, oid] { m_git->checkoutRef(oid); },
-        [this] {
+    // headState() is computed inside the worker so that the blocking
+    // `git branch --show-current` / `rev-parse` never run on the GUI thread.
+    runBackground<HeadState>(
+        this, [this, oid] {
+            m_git->checkoutRef(oid);
+            return m_git->headState();
+        },
+        [this](const HeadState &head) {
             emit busyChanged(false);
-            m_repos->setHeadState(m_git->headState());
+            m_repos->setHeadState(head);
             emit branchesChanged();
             refresh();
         },
