@@ -45,19 +45,32 @@ qreal laneX(int lane) {
     return HistoryDelegate::kLanePad + lane * HistoryDelegate::kLaneWidth;
 }
 
-void paintRails(QPainter *p, const GraphRow &row, int displayCols, qreal midY, qreal botY) {
-    const int cols = qMax(row.lanesBefore.size(), row.lanesAfter.size());
+// Draws one rail per lane slot. Slots keep their column; a closed lane is an
+// empty string and a reused lane changes oid in the same column, so both cases
+// break at the commit row instead of drawing a misleading continuous line.
+void paintRails(QPainter *p, const GraphRow &row, int laneCols, qreal midY, qreal botY) {
+    const int beforeCount = row.lanesBefore.size();
+    const int afterCount = row.lanesAfter.size();
+    const int cols = qMax(beforeCount, afterCount);
     for (int j = 0; j < cols; ++j) {
-        const bool hasBefore = j < row.lanesBefore.size();
-        const bool hasAfter = j < row.lanesAfter.size();
+        const bool hasBefore = j < beforeCount && !row.lanesBefore.at(j).isEmpty();
+        const bool hasAfter = j < afterCount && !row.lanesAfter.at(j).isEmpty();
         if (!hasBefore && !hasAfter)
             continue;
-        const qreal x = laneX(CommitGraph::mapLane(j, cols, displayCols));
+        const QString before = hasBefore ? row.lanesBefore.at(j) : QString();
+        const QString after = hasAfter ? row.lanesAfter.at(j) : QString();
+        const bool continuous = hasBefore && hasAfter && before == after;
+        const qreal x = laneX(qMin(j, laneCols - 1));
         QPen pen(QColor(CommitGraph::laneColor(j)));
         pen.setWidth(2);
         p->setPen(pen);
-        p->drawLine(QPointF(x, hasBefore ? 0 : midY), QPointF(x, hasAfter ? botY : midY));
-        if ((hasBefore != hasAfter) && j != row.nodeLane) {
+        if (continuous) {
+            p->drawLine(QPointF(x, 0), QPointF(x, botY));
+        } else {
+            if (hasBefore)
+                p->drawLine(QPointF(x, 0), QPointF(x, midY));
+            if (hasAfter)
+                p->drawLine(QPointF(x, midY), QPointF(x, botY));
             p->setBrush(QColor(CommitGraph::laneColor(j)));
             p->drawEllipse(QPointF(x, midY), kDotRadius - 1, kDotRadius - 1);
         }
@@ -65,14 +78,13 @@ void paintRails(QPainter *p, const GraphRow &row, int displayCols, qreal midY, q
 }
 
 void paintParentEdges(QPainter *p, const GraphRow &row, const QStringList &parents,
-                      int displayCols, qreal midY, qreal botY) {
-    const int cols = qMax(row.lanesBefore.size(), row.lanesAfter.size());
-    const qreal x0 = laneX(CommitGraph::mapLane(row.nodeLane, cols, displayCols));
+                      int laneCols, qreal midY, qreal botY) {
+    const qreal x0 = laneX(qMin(row.nodeLane, laneCols - 1));
     for (const QString &parent : parents) {
         const int tgt = row.lanesAfter.indexOf(parent);
         if (tgt < 0)
             continue;
-        const qreal x1 = laneX(CommitGraph::mapLane(tgt, cols, displayCols));
+        const qreal x1 = laneX(qMin(tgt, laneCols - 1));
         QPen pen(QColor(CommitGraph::laneColor(tgt)));
         pen.setWidth(2);
         p->setPen(pen);
@@ -93,6 +105,13 @@ HistoryDelegate::HistoryDelegate(QObject *parent) : QStyledItemDelegate(parent) 
 void HistoryDelegate::setRows(const QList<CommitInfo> &commits, const QList<GraphRow> &graph) {
     m_commits = commits;
     m_graph = graph;
+    int maxLane = 1;
+    for (const GraphRow &row : graph) {
+        maxLane = qMax(maxLane, row.nodeLane + 1);
+        maxLane = qMax(maxLane, row.lanesBefore.size());
+        maxLane = qMax(maxLane, row.lanesAfter.size());
+    }
+    m_laneCols = qBound(1, maxLane, kMaxLanes);
 }
 
 QSize HistoryDelegate::sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const {
@@ -107,7 +126,11 @@ void HistoryDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
         return;
     }
     const CommitInfo &c = m_commits.at(row);
-    const GraphRow graph = m_graph.value(row);
+    if (row >= m_graph.size()) {
+        QStyledItemDelegate::paint(painter, option, index);
+        return;
+    }
+    const GraphRow &graph = m_graph.at(row);
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing);
@@ -131,8 +154,9 @@ void HistoryDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
     const QRect r = option.rect;
     const qreal midY = r.top() + kRowHeight / 2.0;
     const qreal botY = r.bottom() + 1;
-    const int cols = qMax(graph.lanesBefore.size(), graph.lanesAfter.size());
-    const int displayCols = qBound(1, cols, kMaxLanes);
+    // One column count for the whole list: rows with fewer lanes must not
+    // narrow the graph cell, otherwise the separator is jagged.
+    const int displayCols = m_laneCols;
     const qreal graphW = kLanePad * 2 + displayCols * kLaneWidth;
 
     // Graph cell separator
@@ -146,7 +170,7 @@ void HistoryDelegate::paint(QPainter *painter, const QStyleOptionViewItem &optio
     painter->translate(r.left(), r.top());
     paintRails(painter, graph, displayCols, midY - r.top(), botY - r.top());
     paintParentEdges(painter, graph, c.parents, displayCols, midY - r.top(), botY - r.top());
-    const qreal xNode = laneX(CommitGraph::mapLane(graph.nodeLane, cols, displayCols));
+    const qreal xNode = laneX(qMin(graph.nodeLane, displayCols - 1));
     painter->setPen(QPen(QColor("#0b1d3a"), 1.2));
     painter->setBrush(QColor(CommitGraph::laneColor(graph.nodeLane)));
     painter->drawEllipse(QPointF(xNode, midY - r.top()), kDotRadius, kDotRadius);
