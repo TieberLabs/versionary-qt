@@ -52,7 +52,11 @@ public:
     // Used to offer "--set-upstream" before pushing instead of parsing
     // (possibly localized) git error text.
     bool currentBranchHasUpstream();
-    void addBranch(const QString &name, bool checkout);    void renameBranch(const QString &oldName, const QString &newName, bool renameRemote);
+    // `baseRef` is the start point for the new branch (branch, tag, remote
+    // ref or commit OID); empty means HEAD. Passing it explicitly is the fix
+    // for "New Branch" on a non-checked-out branch forking from HEAD.
+    void addBranch(const QString &name, bool checkout, const QString &baseRef = QString());
+    void renameBranch(const QString &oldName, const QString &newName, bool renameRemote);
     void deleteBranch(const QString &branch, bool remote, bool deleteRemoteToo = false);
     void mergeBranch(const QString &source, const QString &target);
     void mergeIntoCurrent(const QString &branch);

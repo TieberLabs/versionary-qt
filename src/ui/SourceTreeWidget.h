@@ -26,7 +26,8 @@ signals:
     void busyChanged(bool busy);
     void pullRequested();
     void pushRequested();
-    void addBranchRequested();
+    // `baseRef` is the branch the user right-clicked (empty = no selection).
+    void addBranchRequested(const QString &baseRef);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "ActionToolBar.h"
 #include "AsyncHelper.h"
+#include "BranchBase.h"
 #include "BranchDialog.h"
 #include "CloneDialog.h"
 #include "ErrorDialog.h"
@@ -130,7 +131,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(toolbar, &ActionToolBar::pullRequested, this, &MainWindow::doPull);
     connect(toolbar, &ActionToolBar::pushRequested, this, &MainWindow::doPush);
     connect(toolbar, &ActionToolBar::stashRequested, this, &MainWindow::openStashDialog);
-    connect(toolbar, &ActionToolBar::addBranchRequested, this, &MainWindow::openBranchDialog);
+    // Toolbar button: no branch selection, so the dialog falls back to HEAD.
+    connect(toolbar, &ActionToolBar::addBranchRequested, this,
+            [this] { openBranchDialog(); });
     connect(toolbar, &ActionToolBar::settingsRequested, this, &MainWindow::openSettings);
     connect(toolbar, &ActionToolBar::coffeeRequested, this, &MainWindow::openSupportLink);
 
@@ -622,10 +625,13 @@ void MainWindow::openStashDialog() {
         [this](const QString &e) { showOpError("Stash", e); });
 }
 
-void MainWindow::openBranchDialog() {
+void MainWindow::openBranchDialog(const QString &baseRef) {
     if (!ensureRepoSelected())
         return;
-    BranchDialog dlg(m_repos->headState().branch, this);
+    // Context menu passes the selected branch; the toolbar passes nothing and
+    // falls back to HEAD (see BranchBase.h).
+    const QString base = branchBaseForDialog(baseRef, m_repos->headState());
+    BranchDialog dlg(base, this);
     if (dlg.exec() != QDialog::Accepted)
         return;
     if (dlg.branchName().isEmpty()) {
@@ -636,7 +642,7 @@ void MainWindow::openBranchDialog() {
     const bool checkout = dlg.checkoutAfter();
     setBusy(true);
     runBackgroundVoid(
-        this, [this, name, checkout] { m_git->addBranch(name, checkout); },
+        this, [this, name, checkout, base] { m_git->addBranch(name, checkout, base); },
         [this] {
             setBusy(false);
             refreshAfterBranchChange();
