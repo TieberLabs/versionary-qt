@@ -2,6 +2,7 @@
 #include "AsyncHelper.h"
 #include "DiffViewer.h"
 #include "HistoryDelegate.h"
+#include "InteractiveRebaseDialog.h"
 #include "RepoManager.h"
 #include "SideBySideViewer.h"
 #include "git/DiffPatch.h"
@@ -9,11 +10,14 @@
 #include "models/CommitGraph.h"
 #include "models/CommitLogModel.h"
 
+#include <QAbstractItemView>
+#include <QAction>
 #include <QHBoxLayout>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QHash>
 #include <QInputDialog>
 #include <QItemSelectionModel>
 #include <QLabel>
@@ -23,6 +27,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSet>
 #include <QSettings>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -65,8 +70,11 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
     topRow->addWidget(m_search, 1);
     auto *tagBtn = new QPushButton("Create tag", this);
     auto *checkoutBtn = new QPushButton("Checkout commit", this);
+    auto *rebaseBtn = new QPushButton("Interactive Rebase…", this);
+    rebaseBtn->setObjectName("interactiveRebaseButton");
     topRow->addWidget(tagBtn);
     topRow->addWidget(checkoutBtn);
+    topRow->addWidget(rebaseBtn);
     layout->addLayout(topRow);
     m_emptyLabel = new QLabel("No commits yet.", this);
     m_emptyLabel->setProperty("class", "muted");
@@ -77,7 +85,7 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
     auto *splitter = new QSplitter(Qt::Horizontal, this);
     splitter->setObjectName("HistorySplitter");
     m_log = new QListView(splitter);
-    m_log->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_log->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_log->setUniformItemSizes(true);
     m_log->setMouseTracking(true);
     m_log->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -200,6 +208,7 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
     }
     connect(tagBtn, &QPushButton::clicked, this, &HistoryWidget::createTagForSelected);
     connect(checkoutBtn, &QPushButton::clicked, this, &HistoryWidget::checkoutSelected);
+    connect(rebaseBtn, &QPushButton::clicked, this, &HistoryWidget::interactiveRebaseSelected);
     // NOTE: no selectionChanged connection — MainWindow refreshes us after
     // pointing GitService at the new repo (avoids stale overwrites).
 }
@@ -319,6 +328,10 @@ void HistoryWidget::showContextMenu(const QPoint &pos) {
     menu.addAction("Cherry-pick here", [&] { cherryPickSelected(); });
     menu.addAction("Revert this commit", [&] { revertSelected(); });
     menu.addAction("Rebase current branch onto this", [&] { rebaseOntoSelected(); });
+    const QList<CommitInfo> selected = selectedCommitsOldestFirst();
+    QAction *interactiveAction =
+        menu.addAction("Interactive Rebase…", [&] { interactiveRebaseSelected(); });
+    interactiveAction->setEnabled(!selected.isEmpty());
     menu.exec(m_log->viewport()->mapToGlobal(pos));
 }
 
@@ -504,5 +517,175 @@ void HistoryWidget::checkoutSelected() {
         [this](const QString &e) {
             emit busyChanged(false);
             emit statusMessage(e, true);
+        });
+}
+
+QList<CommitInfo> HistoryWidget::selectedCommitsOldestFirst() const {
+    QSet<QString> selectedOids;
+    if (QItemSelectionModel *selection = m_log->selectionModel()) {
+        for (const QModelIndex &index : selection->selectedRows())
+            selectedOids.insert(m_model->data(index, CommitLogModel::OidRole).toString());
+    }
+
+    // The history log is newest-first; the todo list and its base need the
+    // oldest commit first (git rebase -i order).
+    QList<CommitInfo> selected;
+    const QList<CommitInfo> commits = m_model->allCommits();
+    for (int i = commits.size() - 1; i >= 0; --i) {
+        if (selectedOids.contains(commits.at(i).oid))
+            selected.append(commits.at(i));
+    }
+    return selected;
+}
+
+void HistoryWidget::interactiveRebaseSelected() {
+    const QList<CommitInfo> selected = selectedCommitsOldestFirst();
+    if (selected.isEmpty()) {
+        emit statusMessage("Select one or more commits first", true);
+        return;
+    }
+
+    // A rebase replays everything up to HEAD, so the selection must include
+    // the newest commit and form one contiguous run; otherwise commits would
+    // be dropped silently.
+    const QList<CommitInfo> commits = m_model->allCommits();
+    QSet<QString> selectedOids;
+    for (const CommitInfo &commit : selected)
+        selectedOids.insert(commit.oid);
+
+    bool validSelection = !commits.isEmpty() && selectedOids.contains(commits.first().oid);
+    // The log is newest-first, so HEAD is row 0. The selection must be an
+    // unbroken prefix from HEAD down to the oldest selected commit; a gap or
+    // a missing HEAD would silently drop commits during the rebase.
+    int lastSelected = -1;
+    for (int i = 0; i < commits.size(); ++i) {
+        if (selectedOids.contains(commits.at(i).oid))
+            lastSelected = i;
+    }
+    if (lastSelected < 0) {
+        validSelection = false;
+    } else {
+        for (int i = 0; i <= lastSelected; ++i) {
+            if (!selectedOids.contains(commits.at(i).oid)) {
+                validSelection = false;
+                break;
+            }
+        }
+    }
+    if (!validSelection) {
+        emit statusMessage(
+            "Select a contiguous range that includes the newest commit (HEAD); "
+            "commits outside the selection would be dropped.", true);
+        return;
+    }
+
+    if (selected.first().parents.isEmpty()) {
+        emit statusMessage("Cannot rebase the root commit; select commits after it.", true);
+        return;
+    }
+
+    // Reword needs the full message (subject + body) to prefill the editor.
+    emit busyChanged(true);
+    emit statusMessage("Loading commit messages…", false);
+    runBackground<QHash<QString, QString>>(
+        this,
+        [this, selected] {
+            QHash<QString, QString> messages;
+            for (const CommitInfo &commit : selected)
+                messages.insert(commit.oid, m_git->commitFullMessage(commit.oid));
+            return messages;
+        },
+        [this, selected](const QHash<QString, QString> &messages) {
+            emit busyChanged(false);
+            InteractiveRebaseDialog dialog(selected, messages, this);
+            if (dialog.exec() != QDialog::Accepted)
+                return;
+            beginInteractiveRebase(dialog.todoList(), dialog.baseCommit());
+        },
+        [this](const QString &error) {
+            emit busyChanged(false);
+            emit statusMessage(error, true);
+        });
+}
+
+void HistoryWidget::beginInteractiveRebase(const Rebase::TodoList &todo, const QString &baseOid) {
+    const HeadState head = m_repos->headState();
+    const QString branch = head.branch.isEmpty() ? tr("(detached HEAD)") : head.branch;
+
+    QMessageBox confirm(this);
+    confirm.setWindowTitle(tr("Confirm interactive rebase"));
+    confirm.setIcon(QMessageBox::Question);
+    confirm.setText(tr("Rebase %1 commit(s) onto %2?")
+                        .arg(todo.size())
+                        .arg(baseOid.left(7)));
+    confirm.setInformativeText(tr("This rewrites the history of %1.\n"
+                                 "Dropped commits will be removed; squash/fixup commits "
+                                 "will be combined.").arg(branch));
+    QStringList preview;
+    for (const Rebase::TodoEntry &entry : todo)
+        preview << tr("  %1 %2  %3")
+                       .arg(QString(Rebase::actionToString(entry.action).toUpper()))
+                       .arg(entry.shortOid)
+                       .arg(entry.message);
+    confirm.setDetailedText(preview.join("\n"));
+    confirm.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes)
+        return;
+
+    emit busyChanged(true);
+    runBackgroundVoid(
+        this,
+        [this, baseOid, todo] { m_git->rebaseInteractive(baseOid, todo); },
+        [this, baseOid, todo] {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            showRebaseResult(baseOid, todo.size());
+        },
+        [this](const QString &error) {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            emit statusMessage(withConflictHint(error), true);
+        });
+}
+
+void HistoryWidget::showRebaseResult(const QString &baseOid, int count) {
+    QMessageBox box(this);
+    box.setWindowTitle(tr("Rebase complete"));
+    box.setIcon(QMessageBox::Information);
+    box.setText(tr("Rebased %1 commit(s) onto %2.").arg(count).arg(baseOid.left(7)));
+    box.setInformativeText(tr("History has been rewritten. Review the result, then push "
+                             "to publish it."));
+    QPushButton *pushButton = box.addButton(tr("Push"), QMessageBox::AcceptRole);
+    box.addButton(tr("Close"), QMessageBox::RejectRole);
+    box.exec();
+    if (box.clickedButton() != pushButton)
+        return;
+    pushAfterRebase();
+}
+
+void HistoryWidget::pushAfterRebase() {
+    const bool hasUpstream = m_git->currentBranchHasUpstream();
+    if (!hasUpstream) {
+        if (QMessageBox::question(this, tr("Set Upstream?"),
+                                  tr("This branch has no upstream. Create a new remote branch?"))
+            != QMessageBox::Yes)
+            return;
+    }
+    emit busyChanged(true);
+    runBackgroundVoid(
+        this,
+        [this, hasUpstream] { m_git->push(!hasUpstream); },
+        [this] {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            emit statusMessage(tr("Rebased and pushed."), false);
+        },
+        [this](const QString &error) {
+            emit busyChanged(false);
+            emit statusMessage(error, true);
         });
 }

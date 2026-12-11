@@ -75,9 +75,9 @@ QString GitService::normalizeRelPath(const QString &path) {
 }
 
 GitResult GitService::runOrThrow(const QStringList &args, const QProcessEnvironment &env,
-                                 const QByteArray &input) {
+                                 const QByteArray &input, bool allowEditors) {
     requireRepo();
-    const GitResult r = m_git.run(args, m_repo, env, input);
+    const GitResult r = m_git.run(args, m_repo, env, input, 120000, allowEditors);
     if (!r.ok())
         throw GitException(formatGitError(r));
     return r;

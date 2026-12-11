@@ -102,7 +102,7 @@ bool GitRunner::isGitInstalled() {
 
 GitResult GitRunner::run(const QStringList &args, const QString &cwd,
                          const QProcessEnvironment &env, const QByteArray &input,
-                         int timeoutMs) {    QElapsedTimer timer;
+                         int timeoutMs, bool allowEditors) {    QElapsedTimer timer;
     timer.start();
     GitResult out;
 
@@ -117,7 +117,10 @@ GitResult GitRunner::run(const QStringList &args, const QString &cwd,
         QProcessEnvironment merged = QProcessEnvironment::systemEnvironment();
         for (const QString &key : env.keys())
             merged.insert(key, env.value(key));
-        forceNonInteractiveEnv(merged);
+        // Interactive flows (rebase -i) need to supply GIT_SEQUENCE_EDITOR /
+        // GIT_EDITOR; everything else stays non-interactive.
+        if (!allowEditors)
+            forceNonInteractiveEnv(merged);
         proc.setProcessEnvironment(merged);
         proc.start();
         if (!proc.waitForStarted(10000)) {

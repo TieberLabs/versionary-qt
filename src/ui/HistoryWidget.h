@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/GitTypes.h"
+#include "git/RebaseSequence.h"
 
 #include <QList>
 #include <QWidget>
@@ -44,11 +45,16 @@ private slots:
     void cherryPickSelected();
     void revertSelected();
     void rebaseOntoSelected();
+    void interactiveRebaseSelected();
     void jumpToHead();
     void showContextMenu(const QPoint &pos);
 
 private:
     void updateEmptyLabel();
+    QList<CommitInfo> selectedCommitsOldestFirst() const;
+    void beginInteractiveRebase(const Rebase::TodoList &todo, const QString &baseOid);
+    void showRebaseResult(const QString &baseOid, int count);
+    void pushAfterRebase();
 
 private:
     void loadDetails(const QString &oid);

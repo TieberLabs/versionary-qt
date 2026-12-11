@@ -55,6 +55,8 @@ add_library(versionary_core STATIC
     src/git/GitService.h
     src/git/GitServiceHistory.cpp
     src/git/GitServiceAdvanced.cpp
+    src/git/RebaseSequence.cpp
+    src/git/RebaseSequence.h
     src/git/ProgressParse.cpp
     src/git/ProgressParse.h
     src/git/OperationState.h
@@ -93,6 +95,8 @@ add_library(versionary_core STATIC
     src/ui/FileListDelegate.h
     src/ui/HistoryWidget.cpp
     src/ui/HistoryWidget.h
+    src/ui/InteractiveRebaseDialog.cpp
+    src/ui/InteractiveRebaseDialog.h
     src/ui/HistoryDelegate.cpp
     src/ui/HistoryDelegate.h
     src/ui/DiffViewer.cpp

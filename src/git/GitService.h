@@ -3,6 +3,7 @@
 #include "core/GitRunner.h"
 #include "git/OperationState.h"
 #include "git/ProgressParse.h"
+#include "git/RebaseSequence.h"
 #include "models/GitTypes.h"
 
 #include <QObject>
@@ -75,6 +76,8 @@ public:
     // History (implemented in GitServiceHistory.cpp)
     QList<CommitInfo> commitLog(int skip, int limit, const QString &ref,
                                 const QString &query, bool all);
+    // Full commit message (subject + body), used to prefill reword edits.
+    QString commitFullMessage(const QString &oid);
     CommitDetails commitDetails(const QString &oid);
     QString commitFileDiff(const QString &oid, const QString &filepath, int context,
                            int perParent = -1, bool ignoreWhitespace = false);
@@ -136,6 +139,8 @@ public:
     void rebaseAbort();
     void rebaseContinue();
     void rebaseSkip();
+    // Interactive rebase: drive `git rebase -i` via GIT_SEQUENCE_EDITOR
+    void rebaseInteractive(const QString &upstream, const Rebase::TodoList &todoList);
     QString stashDiff(const QString &ref);
     QList<CommitInfo> fileLog(const QString &path, int limit = 100);
     QList<BlameLine> blame(const QString &path, const QString &rev = "HEAD");
@@ -151,7 +156,7 @@ private:
                                TransportPlan &plan, const ProgressCallback &progress,
                                const std::shared_ptr<std::atomic_bool> &cancel);
     GitResult runOrThrow(const QStringList &args, const QProcessEnvironment &env,
-                         const QByteArray &input = {});
+                         const QByteArray &input = {}, bool allowEditors = false);
     GitResult runOrThrow(const QStringList &args);
     GitResult runWithInput(const QStringList &args, const QByteArray &input);
     void requireRepo() const;
