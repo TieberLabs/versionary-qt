@@ -494,11 +494,16 @@ void HistoryWidget::checkoutSelected() {
         return;
     const QString oid = m_selectedOid;
     emit busyChanged(true);
-    runBackgroundVoid(
-        this, [this, oid] { m_git->checkoutRef(oid); },
-        [this] {
+    // headState() is computed inside the worker so that the blocking
+    // `git branch --show-current` / `rev-parse` never run on the GUI thread.
+    runBackground<HeadState>(
+        this, [this, oid] {
+            m_git->checkoutRef(oid);
+            return m_git->headState();
+        },
+        [this](const HeadState &head) {
             emit busyChanged(false);
-            m_repos->setHeadState(m_git->headState());
+            m_repos->setHeadState(head);
             emit branchesChanged();
         },
         [this](const QString &e) {
