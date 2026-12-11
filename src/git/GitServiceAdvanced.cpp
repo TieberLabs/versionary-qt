@@ -431,11 +431,21 @@ void GitService::writeRebaseEditorPlan(const QStringList &instructions) {
 }
 
 void GitService::prepareRebaseEditorResume(bool skipStopped) {
-    // After a conflict stop, `--continue` runs the editor for the resolved
-    // commit's message BEFORE the pending rewords; `--skip` drops the stopped
-    // commit. Rebuild the plan from the live sequencer state so every future
-    // invocation maps to exactly the right message (or none). An invocation
-    // with no plan line keeps git's message, so a miscount degrades safely.
+    // Rebuild the editor plan from the live sequencer state.
+    //
+    // `--continue` after a conflict stop re-runs the stopped todo entry: git
+    // commits the resolved changes and invokes GIT_EDITOR for that commit's
+    // message FIRST, then processes the remaining entries (every reword/squash
+    // invokes the editor again). So plan line 0 must map the stopped entry —
+    // identified by `stopped-sha` against the todo list this service generated
+    // (the sequencer records the stopped entry in `done`, not in
+    // `git-rebase-todo`, on git 2.47; stopped-sha is the authoritative marker
+    // either way). A reword replays its prepared message, everything else
+    // keeps git's message. `--skip` discards the stopped entry, so its plan
+    // starts at the remaining todo. The todo scan filters the stopped sha out
+    // so alignment holds whether or not the sequencer left it in the file.
+    // Line 0 is always emitted on --continue, so the resolved commit can never
+    // consume a later reword's line even if state looks odd.
     const QString gitDir = GitRunner::resolveGitDir(m_repo);
     if (!QFile::exists(gitDir + "/rebase-merge"))
         return; // no sequencer state; git will report the error itself
@@ -448,44 +458,33 @@ void GitService::prepareRebaseEditorResume(bool skipStopped) {
             entry.action == Rebase::Action::Squash)
             slotOfOid.insert(entry.oid, slot++);
     }
-    auto planLineForReword = [this, &slotOfOid](const QString &sha) -> QString {
-        int index = -1;
-        for (auto it = slotOfOid.constBegin(); it != slotOfOid.constEnd(); ++it) {
-            // The sequencer writes full or abbreviated oids; match either way.
-            if (it.key() == sha || it.key().startsWith(sha) || sha.startsWith(it.key())) {
-                index = it.value();
-                break;
-            }
-        }
-        if (index < 0)
-            return QStringLiteral("keep");
-        const QString msgPath =
-            m_rebaseEditorDir->filePath("messages") + "/msg_" + QString::number(index);
-        return QFile::exists(msgPath)
-            ? QStringLiteral("copy:msg_") + QString::number(index)
-            : QStringLiteral("keep");
+    // The sequencer writes full or abbreviated oids; match either way.
+    auto sameOid = [](const QString &a, const QString &b) {
+        return !a.isEmpty() && !b.isEmpty() &&
+               (a == b || a.startsWith(b) || b.startsWith(a));
     };
+    auto planLineForOid = [this, &slotOfOid, &sameOid](const QString &sha) -> QString {
+        for (auto it = slotOfOid.constBegin(); it != slotOfOid.constEnd(); ++it) {
+            if (!sameOid(it.key(), sha))
+                continue;
+            const QString msgPath = m_rebaseEditorDir->filePath("messages") +
+                                    "/msg_" + QString::number(it.value());
+            // Only reword entries get msg_N files; squash/pick slots fall
+            // through to keep.
+            return QFile::exists(msgPath)
+                ? QStringLiteral("copy:msg_") + QString::number(it.value())
+                : QStringLiteral("keep");
+        }
+        return QStringLiteral("keep");
+    };
+
+    const QString stoppedSha = readMarkerFile(m_repo, "rebase-merge/stopped-sha");
 
     QStringList instructions;
     if (!skipStopped) {
-        // The stopped entry is the last action recorded in `done`; resolving
-        // it on --continue commits through the editor. A reword replays its
-        // prepared message, everything else keeps git's message.
-        const QStringList doneLines =
-            readMarkerFile(m_repo, "rebase-merge/done").split('\n');
-        for (int i = doneLines.size() - 1; i >= 0; --i) {
-            const QString line = doneLines.at(i).trimmed();
-            if (line.isEmpty() || line.startsWith('#'))
-                continue;
-            const QStringList parts = line.split(' ', Qt::SkipEmptyParts);
-            if (parts.size() >= 2) {
-                if (parts.at(0) == QLatin1String("reword"))
-                    instructions << planLineForReword(parts.at(1));
-                else
-                    instructions << QStringLiteral("keep");
-            }
-            break;
-        }
+        // The resolved commit's editor invocation is always the first one.
+        instructions << (stoppedSha.isEmpty() ? QStringLiteral("keep")
+                                              : planLineForOid(stoppedSha));
     }
     // Remaining todo entries, in the order the sequencer will process them.
     const QStringList todoLines =
@@ -497,8 +496,10 @@ void GitService::prepareRebaseEditorResume(bool skipStopped) {
         const QStringList parts = line.split(' ', Qt::SkipEmptyParts);
         if (parts.size() < 2)
             continue;
+        if (sameOid(stoppedSha, parts.at(1)))
+            continue; // already mapped as line 0 (or dropped on --skip)
         if (parts.at(0) == QLatin1String("reword"))
-            instructions << planLineForReword(parts.at(1));
+            instructions << planLineForOid(parts.at(1));
         else if (parts.at(0) == QLatin1String("squash"))
             instructions << QStringLiteral("keep");
         // pick/fixup/drop/exec/label/reset/break do not invoke the editor.

@@ -176,6 +176,113 @@ private slots:
         QCOMPARE(readFile(m_tmp.filePath("resume"), "fileA.txt"), QString("tres\n"));
     }
 
+    // A conflict stop ON the reword entry itself: --continue must replay the
+    // prepared reword message for the resolved commit (plan line 0 = the
+    // stopped entry), not keep the original message and not shift the plan.
+    // Fixture: pick c2 resolved with ours leaves fileA="one", so c3's patch
+    // (expects "dos") conflict-stops while applying as `reword c3`.
+    void conflictStopOnRewordReplaysPreparedMessage() {
+        GitService git(m_auth, m_ssh, m_api, this);
+        QList<CommitInfo> commits;
+        initConflictChain("rewordstop", &git, &commits);
+
+        // Todo: pick c2, reword c3 (prepared message). Base = c0.
+        Rebase::TodoList todo = Rebase::generateTodoList({commits.at(2), commits.at(3)});
+        todo[1].action = Rebase::Action::Reword;
+        todo[1].rewordMessage = "reworded despite stop\n";
+
+        bool threw = false;
+        try {
+            git.rebaseInteractive(commits.at(0).oid, todo);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw); // stop 1: pick c2 conflicts on base
+
+        // Keep ours ("one") so c3's patch conflicts when the reword applies.
+        git.checkoutOurs("fileA.txt");
+        QVERIFY(git.conflictedFiles().isEmpty());
+
+        threw = false;
+        try {
+            git.rebaseContinue();
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw); // stop 2: the reword entry conflict-stops on apply
+
+        QCOMPARE(git.conflictedFiles(), QStringList{"fileA.txt"});
+        git.checkoutTheirs("fileA.txt");
+        QVERIFY(git.conflictedFiles().isEmpty());
+
+        git.rebaseContinue(); // must not throw
+        QVERIFY(!git.operationState().active());
+
+        const QList<CommitInfo> after = oldestFirstLog(&git);
+        QCOMPARE(after.size(), 3); // base, c2, c3 (reworded)
+        QCOMPARE(after.at(1).message, QString("c2"));
+        QCOMPARE(after.at(2).message, QString("reworded despite stop"));
+        QCOMPARE(readFile(m_tmp.filePath("rewordstop"), "fileA.txt"), QString("tres\n"));
+    }
+
+    // `--skip` after a conflict stop with a pending reword: the stopped entry
+    // is dropped and the plan starts at the remaining todo — the reword that
+    // applies next must replay its prepared message. Fixture: c2's patch
+    // expects c1 (conflicts when rebased onto base); c3 creates a brand-new
+    // file, so it applies cleanly once c2 is skipped.
+    void conflictSkipDropsStoppedEntryAndKeepsReword() {
+        const QString repo = m_tmp.filePath("skip");
+        QVERIFY(QDir().mkpath(repo));
+        runGit(repo, {"init", "-q", "-b", "main", "."});
+        runGit(repo, {"config", "user.name", "Test"});
+        runGit(repo, {"config", "user.email", "test@example.com"});
+        auto writeCommit = [&](const QString &subject, const QString &name,
+                               const QString &content) {
+            {
+                // Scoped: the handle must be closed (content flushed) before
+                // git runs, exactly like initConflictChain's writeCommit.
+                QFile file(repo + "/" + name);
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write(content.toUtf8());
+            }
+            runGit(repo, {"add", "."});
+            runGit(repo, {"commit", "-q", "-m", subject});
+        };
+        writeCommit("base", "fileA.txt", "one\n");
+        writeCommit("c1", "fileA.txt", "uno\n");
+        writeCommit("c2", "fileA.txt", "dos\n");
+        writeCommit("c3", "fileB.txt", "brand-new\n");
+
+        GitService git(m_auth, m_ssh, m_api, this);
+        git.setRepoPath(repo);
+        const QList<CommitInfo> commits = oldestFirstLog(&git);
+        QCOMPARE(commits.size(), 4);
+
+        // Todo onto base: pick c2 (conflicts), reword c3 (prepared message).
+        Rebase::TodoList todo = Rebase::generateTodoList({commits.at(2), commits.at(3)});
+        todo[1].action = Rebase::Action::Reword;
+        todo[1].rewordMessage = "reworded after skip\n";
+
+        bool threw = false;
+        try {
+            git.rebaseInteractive(commits.at(0).oid, todo);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw); // stop 1: pick c2 conflicts on base
+        QVERIFY(git.operationState().rebasing);
+
+        git.rebaseSkip(); // must not throw
+        QVERIFY(!git.operationState().active());
+
+        const QList<CommitInfo> after = oldestFirstLog(&git);
+        QCOMPARE(after.size(), 2); // base + reworded c3; c1 and c2 dropped
+        QCOMPARE(after.at(0).message, QString("base"));
+        QCOMPARE(after.at(1).message, QString("reworded after skip"));
+        QCOMPARE(readFile(repo, "fileB.txt"), QString("brand-new\n"));
+        QCOMPARE(readFile(repo, "fileA.txt"), QString("one\n")); // c2 never applied
+    }
+
     // Aborting a conflicted interactive rebase restores the pre-rebase state.
     void conflictAbortRestoresBranch() {
         GitService git(m_auth, m_ssh, m_api, this);
