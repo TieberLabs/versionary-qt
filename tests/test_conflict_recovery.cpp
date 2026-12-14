@@ -505,6 +505,97 @@ private slots:
         QCOMPARE(readFile(m_tmp.filePath("ten-abort"), "fileB.txt"), QString("b\n"));
     }
 
+    // Mid-rebase abort: two commits replay cleanly, the third conflicts on
+    // fileB, and abort must restore the pre-rebase branch/HEAD/history/worktree
+    // — not merely undo a stop before anything was applied.
+    void abortAfterTwoReplayedCommitsRestoresPreRebaseState() {
+        GitService git(m_auth, m_ssh, m_api, this);
+        const QString repo = m_tmp.filePath("abort-mid");
+        QVERIFY(QDir().mkpath(repo));
+        runGit(repo, {"init", "-q", "-b", "main", "."});
+        runGit(repo, {"config", "user.name", "Test"});
+        runGit(repo, {"config", "user.email", "test@example.com"});
+
+        auto writeCommit = [&](const QString &subject,
+                               const QHash<QString, QString> &files) {
+            for (auto it = files.cbegin(); it != files.cend(); ++it) {
+                QFile file(repo + "/" + it.key());
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write(it.value().toUtf8());
+            }
+            runGit(repo, {"add", "."});
+            runGit(repo, {"commit", "-q", "-m", subject});
+        };
+
+        // topic: base -> c1 (fileA) -> c2 (fileA) -> c3 (fileB)
+        writeCommit("base", {{"fileA.txt", "one\n"}, {"fileB.txt", "old\n"}});
+        runGit(repo, {"checkout", "-q", "-b", "topic"});
+        writeCommit("c1", {{"fileA.txt", "uno\n"}});
+        writeCommit("c2", {{"fileA.txt", "dos\n"}});
+        writeCommit("c3", {{"fileB.txt", "new\n"}});
+
+        // Upstream target on main: base plus a fileB change that c3 conflicts
+        // with, while c1/c2 touch only fileA and replay cleanly.
+        runGit(repo, {"checkout", "-q", "main"});
+        writeCommit("u", {{"fileB.txt", "new2\n"}});
+        git.setRepoPath(repo);
+        const GitResult upstream = GitRunner().run({"rev-parse", "HEAD"}, repo);
+        QVERIFY(upstream.ok());
+        const QString upstreamOid = upstream.stdoutText.trimmed();
+        QVERIFY(!upstreamOid.isEmpty());
+
+        runGit(repo, {"checkout", "-q", "topic"});
+        const HeadState before = git.headState();
+        QCOMPARE(before.branch, QString("topic"));
+        const QString headOidBefore = before.oid;
+        const QList<CommitInfo> beforeCommits = oldestFirstLog(&git, "topic");
+        QCOMPARE(beforeCommits.size(), 4);
+        QStringList oidsBefore;
+        for (const CommitInfo &c : beforeCommits)
+            oidsBefore << c.oid;
+
+        // Todo c1..c3: the first two apply onto upstream, c3 conflicts.
+        Rebase::TodoList todo = Rebase::generateTodoList(beforeCommits.mid(1, 3));
+        QCOMPARE(todo.size(), 3);
+
+        bool threw = false;
+        try {
+            git.rebaseInteractive(upstreamOid, todo);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw); // stops on c3 after c1/c2 were replayed
+
+        QVERIFY(git.operationState().rebasing);
+        QCOMPARE(git.conflictedFiles(), QStringList{"fileB.txt"});
+
+        // Prove the rebase really was mid-flight: HEAD is a detached
+        // base + upstream u + c1' + c2', not the original tip.
+        const QList<CommitInfo> mid = oldestFirstLog(&git, "HEAD");
+        // base is shared by both branches; u is the upstream target and
+        // c1'/c2' are the two commits replayed before the conflict on c3.
+        QCOMPARE(mid.size(), 4);
+        QCOMPARE(mid.at(1).message, QString("u"));
+        QCOMPARE(mid.at(2).message, QString("c1"));
+        QCOMPARE(mid.at(3).message, QString("c2"));
+        QVERIFY(mid.at(3).oid != headOidBefore);
+
+        git.rebaseAbort(); // must not throw
+        QVERIFY(!git.operationState().active());
+
+        const HeadState after = git.headState();
+        QCOMPARE(after.branch, QString("topic"));
+        QCOMPARE(after.oid, headOidBefore);
+        const QList<CommitInfo> restored = oldestFirstLog(&git, "topic");
+        QCOMPARE(restored.size(), 4);
+        QStringList oidsAfter;
+        for (const CommitInfo &c : restored)
+            oidsAfter << c.oid;
+        QCOMPARE(oidsAfter, oidsBefore);
+        QCOMPARE(readFile(repo, "fileA.txt"), QString("dos\n"));
+        QCOMPARE(readFile(repo, "fileB.txt"), QString("new\n"));
+    }
+
     // Task t_93b8526a: failure paths leave the repo in a recoverable state.
     // An invalid todo (squash as the first entry) and an unknown base ref are
     // both rejected without touching the repo: no sequencer state, branch /
