@@ -52,8 +52,8 @@ QString readFile(const QString &repo, const QString &name) {
     return QString::fromUtf8(file.readAll());
 }
 
-QList<CommitInfo> oldestFirstLog(GitService *git) {
-    const QList<CommitInfo> log = git->commitLog(0, 100, "main", {}, false);
+QList<CommitInfo> oldestFirstLog(GitService *git, const QString &ref = "main") {
+    const QList<CommitInfo> log = git->commitLog(0, 100, ref, {}, false);
     QList<CommitInfo> oldestFirst;
     oldestFirst.reserve(log.size());
     for (int i = log.size() - 1; i >= 0; --i)
@@ -122,6 +122,44 @@ class TestConflictRecovery : public QObject {
         git->setRepoPath(repo);
         const QList<CommitInfo> commits = oldestFirstLog(git);
         QCOMPARE(commits.size(), 4);
+        if (commitsOut)
+            *commitsOut = commits;
+    }
+
+    // 12-commit chain (oldest first): base0, c1, c2 .. c11. c1 is the
+    // "excluded" commit: rebasing [c2..c11] onto base0 conflict-stops on c2,
+    // because c2's patch expects c1's fileA content. c2 also creates
+    // fileB.txt, which stays in every later tree — abort restoration then has
+    // something to verify beyond fileA.
+    void initTwelveCommitChain(const QString &name, GitService *git,
+                               QList<CommitInfo> *commitsOut) {
+        const QString repo = m_tmp.filePath(name);
+        QVERIFY(QDir().mkpath(repo));
+        runGit(repo, {"init", "-q", "-b", "main", "."});
+        runGit(repo, {"config", "user.name", "Test"});
+        runGit(repo, {"config", "user.email", "test@example.com"});
+        auto writeCommit = [&](const QString &subject, bool createFileB) {
+            {
+                QFile file(repo + "/fileA.txt");
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write((subject + "\n").toUtf8());
+            }
+            if (createFileB) {
+                QFile file(repo + "/fileB.txt");
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write("b\n");
+            }
+            runGit(repo, {"add", "."});
+            runGit(repo, {"commit", "-q", "-m", subject});
+        };
+        writeCommit("base0", false);
+        writeCommit("c1", false);
+        for (int i = 2; i <= 11; ++i)
+            writeCommit(QString("c%1").arg(i), i == 2);
+
+        git->setRepoPath(repo);
+        const QList<CommitInfo> commits = oldestFirstLog(git);
+        QCOMPARE(commits.size(), 12);
         if (commitsOut)
             *commitsOut = commits;
     }
@@ -312,6 +350,161 @@ private slots:
         QCOMPARE(readFile(m_tmp.filePath("abort"), "fileB.txt"), QString("new\n"));
     }
 
+    // Task t_4bdbd334 acceptance (driver level): a 10-commit rebase with one
+    // conflict resolves through the ConflictDialog's plumbing (checkout theirs
+    // + stage — what its "Use Theirs" button calls) and continues to
+    // completion. The progress callback reports the conflict stop.
+    void tenCommitRebaseWithOneConflictResolvesAndCompletes() {
+        GitService git(m_auth, m_ssh, m_api, this);
+        QList<CommitInfo> commits;
+        initTwelveCommitChain("ten-driver", &git, &commits);
+
+        // Todo: pick c2..c11 (10 entries) onto base0; c1 stays out.
+        Rebase::TodoList todo = Rebase::generateTodoList(commits.mid(2, 10));
+        QCOMPARE(todo.size(), 10);
+
+        QStringList phases;
+        QVector<int> percents;
+        auto progress = [&phases, &percents](const GitProgress &p) {
+            phases << p.phase;
+            percents << p.percent;
+        };
+
+        bool threw = false;
+        try {
+            git.rebaseInteractive(commits.at(0).oid, todo, progress);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw); // c2 conflict-stops on base0
+
+        const OperationState stopped = git.operationState();
+        QVERIFY(stopped.rebasing);
+        QCOMPARE(git.conflictedFiles(), QStringList{"fileA.txt"});
+        QCOMPARE(phases, QStringList{QStringLiteral("stopped")});
+        QCOMPARE(percents, QVector<int>{-1});
+
+        // ConflictDialog resolution = checkout theirs + stage.
+        git.checkoutTheirs("fileA.txt");
+        QVERIFY(git.conflictedFiles().isEmpty());
+
+        git.rebaseContinue(); // must not throw
+        QVERIFY(!git.operationState().active());
+
+        const QList<CommitInfo> after = oldestFirstLog(&git);
+        QCOMPARE(after.size(), 11); // base0 + the 10 reworked commits
+        QCOMPARE(after.at(0).message, QString("base0"));
+        QCOMPARE(after.at(1).message, QString("c2"));
+        QCOMPARE(after.at(10).message, QString("c11"));
+        QCOMPARE(readFile(m_tmp.filePath("ten-driver"), "fileA.txt"), QString("c11\n"));
+        QCOMPARE(readFile(m_tmp.filePath("ten-driver"), "fileB.txt"), QString("b\n"));
+    }
+
+    // The clean-completion path: a 10-commit todo replayed onto an unrelated
+    // base finishes in one pass, and the progress callback reports the
+    // terminal "completed" phase at 100%.
+    void tenCommitRebaseWithoutConflictReportsCompleted() {
+        const QString repo = m_tmp.filePath("ten-clean");
+        QVERIFY(QDir().mkpath(repo));
+        runGit(repo, {"init", "-q", "-b", "main", "."});
+        runGit(repo, {"config", "user.name", "Test"});
+        runGit(repo, {"config", "user.email", "test@example.com"});
+        auto writeCommit = [&](const QString &subject, const QString &name,
+                               const QString &content) {
+            {
+                QFile file(repo + "/" + name);
+                QVERIFY(file.open(QIODevice::WriteOnly));
+                file.write(content.toUtf8());
+            }
+            runGit(repo, {"add", "."});
+            runGit(repo, {"commit", "-q", "-m", subject});
+        };
+        // main: base0 + m1 (touches fileC only). topic: branched off base0
+        // with t1..t10 on fileA — a disjoint, conflict-free 10-commit replay.
+        writeCommit("base0", "fileA.txt", "one\n");
+        runGit(repo, {"checkout", "-q", "-b", "topic"});
+        for (int i = 1; i <= 10; ++i)
+            writeCommit(QString("t%1").arg(i), "fileA.txt",
+                        QString("t%1\n").arg(i));
+        runGit(repo, {"checkout", "-q", "main"});
+        writeCommit("m1", "fileC.txt", "m1\n");
+
+        GitService git(m_auth, m_ssh, m_api, this);
+        git.setRepoPath(repo);
+        const QList<CommitInfo> mainCommits = oldestFirstLog(&git);
+        QCOMPARE(mainCommits.size(), 2); // base0, m1
+
+        // Todo from the topic branch: t1..t10, replayed onto m1.
+        runGit(repo, {"checkout", "-q", "topic"});
+        const QList<CommitInfo> topicCommits = oldestFirstLog(&git, "topic");
+        QCOMPARE(topicCommits.size(), 11); // base0, t1..t10
+        Rebase::TodoList todo = Rebase::generateTodoList(topicCommits.mid(1, 10));
+        QCOMPARE(todo.size(), 10);
+
+        QStringList phases;
+        int lastPercent = -1;
+        git.rebaseInteractive(mainCommits.at(1).oid, todo,
+                              [&](const GitProgress &p) {
+                                  phases << p.phase;
+                                  lastPercent = p.percent;
+                              });
+        // One-pass completion: no conflict stop, no throw.
+        QVERIFY(!git.operationState().active());
+        QCOMPARE(phases, QStringList{QStringLiteral("completed")});
+        QCOMPARE(lastPercent, 100);
+
+        const QList<CommitInfo> after = oldestFirstLog(&git, "topic");
+        QCOMPARE(after.size(), 12); // base0, m1, t1'..t10'
+        QCOMPARE(after.at(1).message, QString("m1"));
+        QCOMPARE(after.at(11).message, QString("t10"));
+        QCOMPARE(readFile(repo, "fileA.txt"), QString("t10\n"));
+        QCOMPARE(readFile(repo, "fileC.txt"), QString("m1\n"));
+    }
+
+    // Task t_4bdbd334 acceptance (abort): aborting a 10-commit rebase
+    // mid-way restores the exact pre-rebase state — branch, HEAD oid, full
+    // history, and the working tree.
+    void tenCommitRebaseAbortRestoresPreRebaseState() {
+        GitService git(m_auth, m_ssh, m_api, this);
+        QList<CommitInfo> commits;
+        initTwelveCommitChain("ten-abort", &git, &commits);
+
+        const HeadState headBefore = git.headState();
+        QCOMPARE(headBefore.branch, QString("main"));
+        const QString headOidBefore = headBefore.oid;
+        QStringList oidsBefore;
+        for (const CommitInfo &c : commits)
+            oidsBefore << c.oid;
+
+        Rebase::TodoList todo = Rebase::generateTodoList(commits.mid(2, 10));
+        bool threw = false;
+        try {
+            git.rebaseInteractive(commits.at(0).oid, todo);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw); // conflict stop on c2
+        QVERIFY(git.operationState().rebasing);
+
+        git.rebaseAbort(); // must not throw
+        QVERIFY(!git.operationState().active());
+
+        // Branch and HEAD restored.
+        const HeadState headAfter = git.headState();
+        QCOMPARE(headAfter.branch, QString("main"));
+        QCOMPARE(headAfter.oid, headOidBefore);
+        // Full history restored (same oids, oldest first).
+        const QList<CommitInfo> after = oldestFirstLog(&git);
+        QCOMPARE(after.size(), 12);
+        QStringList oidsAfter;
+        for (const CommitInfo &c : after)
+            oidsAfter << c.oid;
+        QCOMPARE(oidsAfter, oidsBefore);
+        // Working tree restored, including fileB created mid-chain.
+        QCOMPARE(readFile(m_tmp.filePath("ten-abort"), "fileA.txt"), QString("c11\n"));
+        QCOMPARE(readFile(m_tmp.filePath("ten-abort"), "fileB.txt"), QString("b\n"));
+    }
+
     // End-to-end through the real widgets: interactive rebase conflicts, the
     // EXISTING ConflictDialog opens, each resolution chains onto continue, a
     // second conflict stop reopens the dialog, and the rebase result prompt
@@ -428,6 +621,126 @@ private slots:
         QCOMPARE(after.at(2).message, QString("c3"));
         QCOMPARE(readFile(m_tmp.filePath("gui"), "fileA.txt"), QString("tres\n"));
         QVERIFY(QFile::exists(m_tmp.filePath("gui") + "/fileB.txt"));
+    }
+
+    // Task t_4bdbd334 acceptance (end-to-end): a 10-commit interactive rebase
+    // through the real History widget + InteractiveRebaseDialog hits one
+    // conflict, resolves it through the existing ConflictDialog, and completes.
+    void historyWidgetTenCommitRebaseResolvesViaConflictDialog() {
+        GitService git(m_auth, m_ssh, m_api, this);
+        initTwelveCommitChain("ten-gui", &git, nullptr);
+
+        RepoManager repos;
+        repos.addRepository(m_tmp.filePath("ten-gui"));
+        repos.selectRepository(0);
+
+        HistoryWidget widget(&git, &repos);
+        widget.resize(1100, 700);
+        widget.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&widget, 5000));
+        widget.refresh();
+
+        auto *log = widget.findChild<QListView *>();
+        QVERIFY(log);
+        QTRY_COMPARE(log->model()->rowCount(), 12);
+
+        // Newest-first rows: c11 .. c1, base0. Select rows 0..10 (c11..c1)
+        // so the dialog base is base0 (c1's parent) and the todo starts as
+        // [c1..c11]; base0 itself must stay unselected (root-commit guard).
+        auto *selection = log->selectionModel();
+        QVERIFY(selection);
+        const auto flags = QItemSelectionModel::SelectionFlag::Select;
+        for (int row = 0; row <= 10; ++row)
+            selection->select(log->model()->index(row, 0), flags);
+        QCOMPARE(selection->selectedRows(0).size(), 11);
+
+        auto *rebaseButton = widget.findChild<QPushButton *>("interactiveRebaseButton");
+        QVERIFY(rebaseButton);
+        rebaseButton->click();
+
+        int conflictDialogsSeen = 0;
+        int resolutionsDone = 0;
+        bool rebaseDialogTouched = false;
+        bool done = false;
+
+        auto *tick = new QTimer(&widget);
+        tick->setInterval(100);
+        QObject::connect(tick, &QTimer::timeout, &widget, [&] {
+            if (done)
+                return;
+            QWidget *modal = QApplication::activeModalWidget();
+            if (!modal)
+                return;
+            if (auto *dialog = qobject_cast<InteractiveRebaseDialog *>(modal)) {
+                if (rebaseDialogTouched)
+                    return;
+                rebaseDialogTouched = true;
+                auto *list = dialog->findChild<QListWidget *>("rebaseTodoList");
+                if (!list)
+                    return;
+                // Rows oldest-first: c1 .. c11. Drop c1 so the todo is
+                // [pick c2 .. pick c11] (10 entries) onto base0 — c2's patch
+                // conflicts there.
+                if (list->count() != 11)
+                    return; // list not populated yet; retry next tick
+                auto combos = combosFor(list, 11);
+                combos[0]->setCurrentIndex(4); // drop
+                // Defer the click: accepting opens the confirmation
+                // synchronously and would re-enter the slot.
+                QTimer::singleShot(0, &widget, [&] {
+                    auto *m = qobject_cast<InteractiveRebaseDialog *>(
+                        QApplication::activeModalWidget());
+                    auto *go = m ? m->findChild<QPushButton *>("rebaseButton") : nullptr;
+                    if (go)
+                        go->click();
+                });
+                return;
+            }
+            if (auto *conflict = qobject_cast<ConflictDialog *>(modal)) {
+                // Stack-allocated dialogs can reuse the same address, so mark
+                // handled dialogs with a property instead of comparing pointers.
+                if (conflict->property("tickHandled").toBool())
+                    return;
+                conflict->setProperty("tickHandled", true);
+                conflictDialogsSeen++;
+                // The single conflict: take theirs (c2's fileA content).
+                QPushButton *btn = buttonWithText(conflict, "Use Theirs");
+                QVERIFY2(btn, "ConflictDialog resolution button missing");
+                QTest::mouseClick(btn, Qt::MouseButton::LeftButton);
+                resolutionsDone++;
+                return;
+            }
+            if (auto *box = qobject_cast<QMessageBox *>(modal)) {
+                if (box->windowTitle().contains("Confirm", Qt::CaseInsensitive)) {
+                    if (auto *yes = box->button(QMessageBox::Yes))
+                        QTest::mouseClick(yes, Qt::MouseButton::LeftButton);
+                    return;
+                }
+                if (box->windowTitle().contains("Rebase complete", Qt::CaseInsensitive)) {
+                    QPushButton *close = buttonWithText(box, "Close");
+                    if (close) {
+                        QTest::mouseClick(close, Qt::MouseButton::LeftButton);
+                        done = true;
+                    }
+                }
+            }
+        });
+        tick->start();
+
+        QTRY_VERIFY_WITH_TIMEOUT(done, 60000);
+        tick->stop();
+
+        // The one conflict stop went through the existing ConflictDialog.
+        QCOMPARE(conflictDialogsSeen, 1);
+        QCOMPARE(resolutionsDone, 1);
+        QVERIFY(!git.operationState().active());
+
+        const QList<CommitInfo> after = oldestFirstLog(&git);
+        QCOMPARE(after.size(), 11); // base0 + the 10 reworked commits
+        QCOMPARE(after.at(1).message, QString("c2"));
+        QCOMPARE(after.at(10).message, QString("c11"));
+        QCOMPARE(readFile(m_tmp.filePath("ten-gui"), "fileA.txt"), QString("c11\n"));
+        QVERIFY(QFile::exists(m_tmp.filePath("ten-gui") + "/fileB.txt"));
     }
 };
 

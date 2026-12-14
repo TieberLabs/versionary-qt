@@ -144,7 +144,13 @@ public:
     // A conflicted rebase stops mid-todo; rebaseContinue()/rebaseSkip() then
     // keep applying the remaining entries, so the prepared reword messages
     // survive until the rebase finishes or is aborted.
-    void rebaseInteractive(const QString &upstream, const Rebase::TodoList &todoList);
+    // `progress` (optional) reports terminal phases. `git rebase` emits no
+    // per-commit progress, so there are no intermediate percentages:
+    // "stopped" fires when the rebase halts mid-todo (a conflict — resolve via
+    // conflictedFiles()/ConflictDialog, then rebaseContinue()), and
+    // "completed" (100%) fires when the whole todo replays in one pass.
+    void rebaseInteractive(const QString &upstream, const Rebase::TodoList &todoList,
+                           ProgressCallback progress = {});
     QString stashDiff(const QString &ref);
     QList<CommitInfo> fileLog(const QString &path, int limit = 100);
     QList<BlameLine> blame(const QString &path, const QString &rev = "HEAD");

@@ -265,7 +265,9 @@ QList<BlameLine> GitService::blame(const QString &path, const QString &rev) {
     return out;
 }
 
-void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoList &todoList) {
+void GitService::rebaseInteractive(const QString &upstream,
+                                   const Rebase::TodoList &todoList,
+                                   ProgressCallback progress) {
     // Validate the todo list first
     const Rebase::ValidationResult validation = Rebase::validateTodoList(todoList);
     if (!validation.valid) {
@@ -389,11 +391,21 @@ void GitService::rebaseInteractive(const QString &upstream, const Rebase::TodoLi
 
     env.insert("GIT_SEQUENCE_EDITOR", sequenceEditorScript);
 
-    // Run the interactive rebase
-    // The temp file will be auto-removed when tempFile goes out of scope (after rebase completes)
-    // runOrThrow throws on failure, so a non-zero rebase never falls through.
-    runOrThrow({"rebase", "-i", upstream.trimmed()}, env, QByteArray(),
-               /*allowEditors=*/true);
+    // Run the interactive rebase.
+    // The temp file will be auto-removed when tempFile goes out of scope
+    // (after rebase completes). Run git directly instead of via runOrThrow()
+    // so the optional progress callback can distinguish a resumable stop
+    // (conflict — the sequencer state is still live) from a flat failure
+    // before the error is thrown.
+    const GitResult r = m_git.run({"rebase", "-i", upstream.trimmed()}, m_repo, env,
+                                  QByteArray(), 120000, /*allowEditors=*/true);
+    if (!r.ok()) {
+        if (progress && operationState().rebasing)
+            progress(GitProgress{QStringLiteral("stopped"), -1});
+        throw GitException(formatGitError(r));
+    }
+    if (progress)
+        progress(GitProgress{QStringLiteral("completed"), 100});
     // Rebase completed without stopping: no pending editor invocations remain.
     clearRebaseEditor();
 }
