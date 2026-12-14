@@ -59,6 +59,19 @@ public:
     void fastForwardBranch(const QString &branch);
     QString pullRequestUrl(const QString &branch);
 
+    // Worktrees (implemented in GitServiceWorktree.cpp). All operate on the
+    // repository at repoPath(); `git worktree` subcommands work from any
+    // worktree of that repository, so the shared service is fine here.
+    QList<WorktreeInfo> listWorktrees();
+    // newBranch=true creates branch `ref` from `startPoint` (empty = HEAD);
+    // otherwise it checks out the existing `ref` (empty = HEAD).
+    void addWorktree(const QString &path, const QString &ref, bool newBranch,
+                     const QString &startPoint);
+    // Returns false when git refuses (e.g. a dirty worktree without force).
+    bool removeWorktree(const QString &path, bool force);
+    bool isWorktreeLocked(const QString &path);
+    void unlockWorktree(const QString &path);
+
     // Staging / commit
     QStringList listChanges();
     QStringList listStaged();

@@ -55,6 +55,9 @@ add_library(versionary_core STATIC
     src/git/GitService.h
     src/git/GitServiceHistory.cpp
     src/git/GitServiceAdvanced.cpp
+    src/git/GitServiceWorktree.cpp
+    src/git/WorktreeController.cpp
+    src/git/WorktreeController.h
     src/git/ProgressParse.cpp
     src/git/ProgressParse.h
     src/git/OperationState.h

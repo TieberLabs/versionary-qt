@@ -62,3 +62,18 @@ struct FileDiff {
     QString target;
     QString patch;
 };
+
+// One entry of `git worktree list --porcelain`. The main checkout is simply
+// the entry whose path equals the repository toplevel; linked worktrees are
+// the rest. `branch` is empty for a detached HEAD.
+struct WorktreeInfo {
+    QString path;   // absolute worktree directory
+    QString branch; // checked-out branch, empty when detached
+    QString commit; // HEAD oid (full)
+    bool bare = false;
+    bool locked = false;
+    bool prunable = false;
+
+    QString shortOid() const { return commit.left(7); }
+    bool isDetached() const { return branch.isEmpty(); }
+};
