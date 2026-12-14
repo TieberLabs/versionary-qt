@@ -41,6 +41,13 @@ add_versionary_test(test_giterror)
 add_versionary_test(test_signing)
 add_versionary_test(test_history_graph)
 
+add_versionary_test(test_onboarding_async)
+add_versionary_test(test_onboarding_hanging_git)
+add_versionary_test(test_grep_gate_sync_gitrunner)
+target_compile_definitions(test_grep_gate_sync_gitrunner PRIVATE
+    "CHECK_SCRIPT=\"${CMAKE_SOURCE_DIR}/scripts/check_sync_gitrunner.sh\""
+    "CHECK_UI_DIR=\"${CMAKE_SOURCE_DIR}/src/ui\"")
+
 if(WIN32)
   # test_layout's splitter geometry assertions fail on Windows CI (see
   # run history). Still built for compile coverage, just never executed
