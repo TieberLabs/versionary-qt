@@ -505,6 +505,72 @@ private slots:
         QCOMPARE(readFile(m_tmp.filePath("ten-abort"), "fileB.txt"), QString("b\n"));
     }
 
+    // Task t_93b8526a: failure paths leave the repo in a recoverable state.
+    // An invalid todo (squash as the first entry) and an unknown base ref are
+    // both rejected without touching the repo: no sequencer state, branch /
+    // HEAD / history / worktree unchanged, and a subsequent clean rebase still
+    // completes.
+    void failedRebaseStartLeavesRepoRecoverable() {
+        GitService git(m_auth, m_ssh, m_api, this);
+        QList<CommitInfo> commits;
+        initConflictChain("failpath", &git, &commits);
+
+        const HeadState headBefore = git.headState();
+        QCOMPARE(headBefore.branch, QString("main"));
+        const QString headOidBefore = headBefore.oid;
+        QStringList oidsBefore;
+        for (const CommitInfo &c : commits)
+            oidsBefore << c.oid;
+
+        // Failure 1: invalid todo — a squash as the first entry is rejected
+        // before git runs, so the repo is never touched.
+        Rebase::TodoList badTodo = Rebase::generateTodoList(commits.mid(1));
+        badTodo[0].action = Rebase::Action::Squash;
+        bool threw = false;
+        QString errorMessage;
+        try {
+            git.rebaseInteractive(commits.at(0).oid, badTodo);
+        } catch (const GitException &e) {
+            threw = true;
+            errorMessage = e.qmessage();
+        }
+        QVERIFY(threw);
+        QVERIFY2(errorMessage.contains("squash"), qPrintable(errorMessage));
+        QVERIFY(!git.operationState().active()); // no sequencer state created
+
+        // Failure 2: unknown base ref — git refuses to start the rebase.
+        threw = false;
+        try {
+            git.rebaseInteractive("no-such-ref",
+                                  Rebase::generateTodoList(commits.mid(1)));
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        QVERIFY(threw);
+        QVERIFY(!git.operationState().active());
+
+        // Both failures left the repo exactly as it was.
+        const HeadState headAfter = git.headState();
+        QCOMPARE(headAfter.branch, QString("main"));
+        QCOMPARE(headAfter.oid, headOidBefore);
+        const QList<CommitInfo> after = oldestFirstLog(&git);
+        QCOMPARE(after.size(), 4);
+        QStringList oidsAfter;
+        for (const CommitInfo &c : after)
+            oidsAfter << c.oid;
+        QCOMPARE(oidsAfter, oidsBefore);
+        QCOMPARE(readFile(m_tmp.filePath("failpath"), "fileA.txt"), QString("tres\n"));
+        QCOMPARE(readFile(m_tmp.filePath("failpath"), "fileB.txt"), QString("new\n"));
+
+        // Recoverable: a subsequent clean interactive rebase still completes.
+        git.rebaseInteractive(commits.at(0).oid,
+                              Rebase::generateTodoList(commits.mid(1))); // must not throw
+        QVERIFY(!git.operationState().active());
+        const QList<CommitInfo> replayed = oldestFirstLog(&git);
+        QCOMPARE(replayed.size(), 4); // base + c1..c3 replayed cleanly
+        QCOMPARE(readFile(m_tmp.filePath("failpath"), "fileA.txt"), QString("tres\n"));
+    }
+
     // End-to-end through the real widgets: interactive rebase conflicts, the
     // EXISTING ConflictDialog opens, each resolution chains onto continue, a
     // second conflict stop reopens the dialog, and the rebase result prompt
