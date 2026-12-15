@@ -5,6 +5,8 @@
 #include <QString>
 #include <QStringList>
 
+#include "MergeBackDialog.h"
+
 class ActionToolBar;
 class ApiClient;
 class AuthStore;
@@ -24,6 +26,9 @@ class SourceTreeWidget;
 class SshStore;
 class StagingWidget;
 class ThemeManager;
+class WorktreeCreateDialog;
+class WorktreeModel;
+class WorktreeTreeView;
 
 // Main window: toolbar, repo tabs, source tree + changes/history splitter.
 // Wires every panel to GitService through background tasks and owns the
@@ -79,6 +84,23 @@ private slots:
     void watchBusyTimeout();
     void refreshAfterBranchChange();
     void onApplicationStateChanged(Qt::ApplicationState state);
+    // Worktree slots
+    void openWorktreePanel();
+    void refreshWorktreePanel();
+    void refreshWorktreeStatus(int row, const QString &worktreePath);
+    void onCreateWorktree();
+    void createWorktree(const QString &path, const QString &ref, bool newBranch, const QString &startPoint, bool checkout);
+    void onMergeBackWorktree(const QString &path);
+    void mergeBackWorktree(const QString &path, const QString &sourceBranch, const QString &targetBranch,
+                           MergeBackDialog::Strategy strategy, bool deleteAfterMerge, bool abortOnConflict);
+    void onRemoveWorktree(const QString &path);
+    void onTabRemoveWorktreeRequested(int repoIndex);
+    void confirmAndRemoveWorktree(const QString &path);
+    void removeWorktree(const QString &path, bool force, bool stashFirst);
+    void onLockWorktree(const QString &path);
+    void onUnlockWorktree(const QString &path);
+    void onOpenWorktree(const QString &path);
+    void onTabMergeBackRequested(int repoIndex);
 
 private:
     void selectRepoAndRefresh(int index);
@@ -111,6 +133,12 @@ protected:
     SourceTreeWidget *m_sourceTree;
     StagingWidget *m_staging;
     HistoryWidget *m_history;
+    // Worktree panel
+    WorktreeModel *m_worktreeModel = nullptr;
+    WorktreeTreeView *m_worktreeView = nullptr;
+    QWidget *m_worktreePanel = nullptr;
+    QWidget *m_worktreeEmptyState = nullptr;
+
     int m_busyCount = 0;
     qint64 m_lastFocusFetch = 0;
     qint64 m_busySince = 0;

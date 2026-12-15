@@ -17,6 +17,8 @@ public:
 signals:
     void renameRequested(int repoIndex);
     void closeRequested(int repoIndex);
+    void mergeBackRequested(int repoIndex);
+    void removeWorktreeRequested(int repoIndex);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

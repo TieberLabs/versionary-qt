@@ -124,6 +124,16 @@ add_library(versionary_core STATIC
     src/ui/OnboardingDialog.h
     src/ui/QuickOpenDialog.cpp
     src/ui/QuickOpenDialog.h
+    src/ui/WorktreeModel.cpp
+    src/ui/WorktreeModel.h
+    src/ui/WorktreeTreeView.cpp
+    src/ui/WorktreeTreeView.h
+    src/ui/WorktreeUtils.cpp
+    src/ui/WorktreeUtils.h
+    src/ui/WorktreeCreateDialog.cpp
+    src/ui/WorktreeCreateDialog.h
+    src/ui/MergeBackDialog.cpp
+    src/ui/MergeBackDialog.h
 )
 target_link_libraries(versionary_core PUBLIC
     Qt6::Widgets Qt6::Network Qt6::Concurrent)

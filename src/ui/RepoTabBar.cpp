@@ -1,10 +1,12 @@
 #include "RepoTabBar.h"
 #include "FlowLayout.h"
 #include "RepoManager.h"
+#include "models/GitTypes.h"
 
 #include <QApplication>
 #include <QComboBox>
 #include <QDrag>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QMenu>
@@ -14,6 +16,33 @@
 #include <QPushButton>
 
 const char *RepoTabBar::kDragMime = "application/x-versionary-repotab";
+
+static QString formatWorktreeSuffix(const RepositoryEntry &r) {
+    QString suffix;
+    if (r.merging || r.rebasing) {
+        suffix += " ⟳";
+    }
+    if (!r.detachedOid.isEmpty()) {
+        suffix += " @" + r.detachedOid;
+    } else {
+        if (r.ahead > 0 && r.behind > 0)
+            suffix += QString(" ↑%1 ↓%2").arg(r.ahead).arg(r.behind);
+        else if (r.ahead > 0)
+            suffix += QString(" ↑%1").arg(r.ahead);
+        else if (r.behind > 0)
+            suffix += QString(" ↓%1").arg(r.behind);
+        if (r.dirty)
+            suffix += " ●";
+    }
+    if (!r.isMain && r.branch.isEmpty() && r.detachedOid.isEmpty()) {
+        // Detached worktree without oid - show path suffix
+        QFileInfo fi(r.path);
+        suffix += " 🌱" + fi.fileName();
+    } else if (!r.isMain) {
+        suffix += " 🌱" + (r.branch.isEmpty() ? r.detachedOid : r.branch);
+    }
+    return suffix;
+}
 
 RepoTabBar::RepoTabBar(RepoManager *repos, QWidget *parent)
     : QWidget(parent), m_repos(repos) {
@@ -60,12 +89,13 @@ void RepoTabBar::rebuild() {
     for (int pos = 0; pos < inWs.size(); ++pos) {
         const int repoIdx = inWs.at(pos);
         const RepositoryEntry r = m_repos->repositories().at(repoIdx);
-        auto *btn = new QPushButton(r.name, m_strip);
+        const QString label = r.name + formatWorktreeSuffix(r);
+        auto *btn = new QPushButton(label, m_strip);
         btn->setProperty("tab", true);
         // QSS ".tab" rules match the "class" property (like primary/danger).
         btn->setProperty("class", "tab");
         btn->setProperty("repoPos", pos);
-        btn->setToolTip(r.path);
+        btn->setToolTip(r.path + (r.upstream.isEmpty() ? "" : "\nUpstream: " + r.upstream));
         btn->setCheckable(true);
         btn->setAutoExclusive(true);
         btn->setChecked(repoIdx == m_repos->selectedIndex());
@@ -150,21 +180,42 @@ void RepoTabBar::showContextMenu(const QPoint &pos) {
     if (posIdx < 0 || posIdx >= inWs.size())
         return;
     const int repoIdx = inWs.at(posIdx);
+    const RepositoryEntry r = m_repos->repositories().at(repoIdx);
     QMenu menu(this);
     QAction *rename = menu.addAction("Rename…");
     QMenu *moveTo = menu.addMenu("Move to Workspace");
     const WorkspaceState ws = m_repos->workspaces();
     for (int i = 0; i < ws.workspaces.size(); ++i)
         moveTo->addAction(ws.workspaces.at(i).name)->setData(i);
-    menu.addSeparator();
-    QAction *close = menu.addAction("Close Repository");
-    QAction *chosen = menu.exec(m_strip->mapToGlobal(pos));
-    if (chosen == rename)
-        emit renameRequested(repoIdx);
-    else if (chosen == close)
-        emit closeRequested(repoIdx);
-    else if (chosen && chosen->parentWidget() == moveTo)
-        m_repos->moveRepositoryToWorkspace(repoIdx, chosen->data().toInt());
+    // Worktree-specific actions (only for non-main repos)
+    if (!r.isMain) {
+        menu.addSeparator();
+        QAction *mergeBack = menu.addAction("Merge Back…");
+        QAction *removeWt = menu.addAction("Remove Worktree…");
+        menu.addSeparator();
+        QAction *close = menu.addAction("Close Repository");
+        QAction *chosen = menu.exec(m_strip->mapToGlobal(pos));
+        if (chosen == rename)
+            emit renameRequested(repoIdx);
+        else if (chosen == mergeBack)
+            emit mergeBackRequested(repoIdx);
+        else if (chosen == removeWt)
+            emit removeWorktreeRequested(repoIdx);
+        else if (chosen == close)
+            emit closeRequested(repoIdx);
+        else if (chosen && chosen->parentWidget() == moveTo)
+            m_repos->moveRepositoryToWorkspace(repoIdx, chosen->data().toInt());
+    } else {
+        menu.addSeparator();
+        QAction *close = menu.addAction("Close Repository");
+        QAction *chosen = menu.exec(m_strip->mapToGlobal(pos));
+        if (chosen == rename)
+            emit renameRequested(repoIdx);
+        else if (chosen == close)
+            emit closeRequested(repoIdx);
+        else if (chosen && chosen->parentWidget() == moveTo)
+            m_repos->moveRepositoryToWorkspace(repoIdx, chosen->data().toInt());
+    }
 }
 
 void RepoTabBar::showWorkspaceDialog(bool rename) {

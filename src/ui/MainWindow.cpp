@@ -4,7 +4,9 @@
 #include "BranchDialog.h"
 #include "CloneDialog.h"
 #include "ErrorDialog.h"
+#include "core/GitRunner.h"
 #include "HistoryWidget.h"
+#include "MergeBackDialog.h"
 #include "OnboardingDialog.h"
 #include "OperationProgressDialog.h"
 #include "QuickOpenDialog.h"
@@ -16,6 +18,9 @@
 #include "StagingWidget.h"
 #include "StashDialog.h"
 #include "ThemeManager.h"
+#include "WorktreeCreateDialog.h"
+#include "WorktreeModel.h"
+#include "WorktreeTreeView.h"
 #include "core/AuthStore.h"
 #include "core/IdentityStore.h"
 #include "core/SshStore.h"
@@ -72,6 +77,22 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     m_staging = new StagingWidget(m_git, m_repos, this);
     m_history = new HistoryWidget(m_git, m_repos, this);
 
+    // Worktree panel (left sidebar tab)
+    m_worktreeModel = new WorktreeModel(this);
+    m_worktreeView = new WorktreeTreeView(this);
+    m_worktreeView->setModel(m_worktreeModel);
+    connect(m_worktreeView, &WorktreeTreeView::createWorktreeRequested, this, &MainWindow::onCreateWorktree);
+    connect(m_worktreeView, &WorktreeTreeView::removeWorktreeRequested, this, &MainWindow::onRemoveWorktree);
+    connect(m_worktreeView, &WorktreeTreeView::mergeBackRequested, this, &MainWindow::onMergeBackWorktree);
+    connect(m_worktreeView, &WorktreeTreeView::openWorktreeRequested, this, &MainWindow::onOpenWorktree);
+    connect(m_worktreeView, &WorktreeTreeView::lockWorktreeRequested, this, &MainWindow::onLockWorktree);
+    connect(m_worktreeView, &WorktreeTreeView::unlockWorktreeRequested, this, &MainWindow::onUnlockWorktree);
+
+    auto *leftTabs = new QTabWidget(this);
+    leftTabs->setObjectName("LeftTabs");
+    leftTabs->addTab(m_sourceTree, "Files");
+    leftTabs->addTab(m_worktreeView, "Worktrees");
+
     auto *center = new QWidget(this);
     center->setObjectName("Central");
     auto *centerLayout = new QVBoxLayout(center);
@@ -80,7 +101,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     auto *splitter = new QSplitter(Qt::Horizontal, center);
     splitter->setObjectName("CenterSplitter");
     m_centerSplitter = splitter;
-    splitter->addWidget(m_sourceTree);
+    splitter->addWidget(leftTabs);
     m_rightTabs = new QTabWidget(center);
     m_rightTabs->setObjectName("MainTabs");
     m_rightTabs->addTab(m_staging, "Changes");
@@ -133,6 +154,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(toolbar, &ActionToolBar::addBranchRequested, this, &MainWindow::openBranchDialog);
     connect(toolbar, &ActionToolBar::settingsRequested, this, &MainWindow::openSettings);
     connect(toolbar, &ActionToolBar::coffeeRequested, this, &MainWindow::openSupportLink);
+    connect(toolbar, &ActionToolBar::worktreeRequested, this, &MainWindow::openWorktreePanel);
 
     connect(m_repos, &RepoManager::selectionChanged, this, &MainWindow::onRepoSelected);
     connect(m_repos, &RepoManager::repositoriesChanged, this, &MainWindow::updateEmptyState);
@@ -144,6 +166,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
             m_repos->renameRepository(idx, name.trimmed());
     });
     connect(m_tabs, &RepoTabBar::closeRequested, m_repos, &RepoManager::removeRepository);
+    connect(m_tabs, &RepoTabBar::mergeBackRequested, this, &MainWindow::onTabMergeBackRequested);
+    connect(m_tabs, &RepoTabBar::removeWorktreeRequested, this, &MainWindow::onTabRemoveWorktreeRequested);
 
     for (auto *panel : {static_cast<QWidget *>(m_sourceTree), static_cast<QWidget *>(m_staging),
                         static_cast<QWidget *>(m_history)}) {
@@ -831,4 +855,401 @@ void MainWindow::onApplicationStateChanged(Qt::ApplicationState state) {
         return;
     m_lastFocusFetch = now;
     doFetch();
+}
+
+// ==== Worktree slots =====================================================
+
+void MainWindow::openWorktreePanel() {
+    if (!ensureRepoSelected())
+        return;
+    refreshWorktreePanel();
+}
+
+void MainWindow::refreshWorktreePanel() {
+    if (m_repos->selectedPath().isEmpty())
+        return;
+
+    // Set GitService to the selected repo
+    m_git->setRepoPath(m_repos->selectedPath());
+
+    runBackground<QList<WorktreeInfo>>(
+        this,
+        [this] { return m_git->listWorktrees(); },
+        [this](const QList<WorktreeInfo> &worktrees) {
+            m_worktreeModel->setWorktrees(worktrees);
+            // Update status for each worktree
+            for (int i = 0; i < worktrees.size(); ++i) {
+                refreshWorktreeStatus(i, worktrees[i].path);
+            }
+        },
+        [this](const QString &e) { showOpError("List Worktrees", e); });
+}
+
+void MainWindow::refreshWorktreeStatus(int row, const QString &worktreePath) {
+    const QString repoPath = m_repos->selectedPath();
+    if (repoPath.isEmpty() || worktreePath.isEmpty())
+        return;
+
+    runBackground<QVariantMap>(
+        this,
+        [worktreePath] {
+            QVariantMap status;
+            GitRunner git;
+            QString gitDir = git.resolveGitDir(worktreePath);
+            QString branch;
+
+            // Get current branch
+            GitResult r = git.run({"branch", "--show-current"}, gitDir);
+            if (r.ok())
+                branch = r.stdoutText.trimmed();
+
+            // Check dirty
+            r = git.run({"status", "--porcelain", "--untracked-files=no"}, gitDir);
+            status["dirty"] = !r.stdoutText.trimmed().isEmpty();
+
+            // Get ahead/behind
+            if (!branch.isEmpty()) {
+                r = git.run({"rev-parse", "--abbrev-ref", "--symbolic-full-name", branch + "@{u}"}, gitDir);
+                if (r.ok() && !r.stdoutText.trimmed().isEmpty()) {
+                    QString upstream = r.stdoutText.trimmed();
+                    status["upstream"] = upstream;
+
+                    r = git.run({"rev-list", "--left-right", "--count", branch + "..." + upstream}, gitDir);
+                    if (r.ok()) {
+                        QStringList parts = r.stdoutText.trimmed().split('\t');
+                        if (parts.size() == 2) {
+                            status["ahead"] = parts[0].toInt();
+                            status["behind"] = parts[1].toInt();
+                        }
+                    }
+                }
+            }
+
+            // Check merge/rebase state
+            status["merging"] = QFile::exists(gitDir + "/MERGE_HEAD");
+            status["rebasing"] = QFile::exists(gitDir + "/rebase-merge") || QFile::exists(gitDir + "/rebase-apply");
+
+            // Check detached HEAD
+            if (branch.isEmpty()) {
+                r = git.run({"rev-parse", "--short", "HEAD"}, gitDir);
+                if (r.ok()) {
+                    status["detachedOid"] = r.stdoutText.trimmed().left(7);
+                }
+            }
+
+            return status;
+        },
+        [this, row](const QVariantMap &status) {
+            m_worktreeModel->updateStatus(row, status);
+        },
+        [this](const QString &e) { showStatus("Failed to refresh worktree status: " + e, true); });
+}
+
+void MainWindow::onCreateWorktree() {
+    if (!ensureRepoSelected())
+        return;
+
+    // Get branches and tags for the dialog
+    const QString repoPath = m_repos->selectedPath();
+    runBackground<QStringList>(
+        this,
+        [repoPath] {
+            QStringList refs;
+            GitRunner git;
+            GitResult r = git.run({"branch", "--format=%(refname:short)"}, repoPath);
+            if (r.ok())
+                refs << r.stdoutText.split('\n', Qt::SkipEmptyParts);
+            r = git.run({"tag", "--format=%(refname:short)"}, repoPath);
+            if (r.ok())
+                refs << r.stdoutText.split('\n', Qt::SkipEmptyParts);
+            return refs;
+        },
+        [this](const QStringList &refs) {
+            QStringList branches, tags;
+            for (const QString &ref : refs) {
+                if (ref.startsWith("refs/tags/"))
+                    tags << ref.mid(10);
+                else
+                    branches << ref;
+            }
+            auto *dlg = new WorktreeCreateDialog(branches, tags, this);
+            dlg->setAttribute(Qt::WA_DeleteOnClose);
+            connect(dlg, &WorktreeCreateDialog::accepted, this, [this](const QString &dest, const QString &src, bool newBranch, const QString &startPoint, bool checkout) {
+                createWorktree(dest, src, newBranch, startPoint, checkout);
+            });
+            dlg->show();
+        },
+        [this](const QString &e) { showOpError("Get Refs", e); });
+}
+
+void MainWindow::createWorktree(const QString &path, const QString &ref, bool newBranch, const QString &startPoint, bool checkout) {
+    if (!ensureRepoSelected())
+        return;
+
+    m_git->setRepoPath(m_repos->selectedPath());
+    setBusy(true);
+    showStatus("Creating worktree...", false);
+
+    runBackgroundVoid(
+        this,
+        [this, path, ref, newBranch, startPoint] {
+            m_git->addWorktree(path, ref, newBranch, startPoint);
+        },
+        [this, path, checkout] {
+            setBusy(false);
+            showStatus("Worktree created successfully", false);
+            refreshWorktreePanel();
+            if (checkout) {
+                // Add the worktree as a repository entry
+                m_repos->addRepository(path);
+            }
+        },
+        [this](const QString &e) {
+            setBusy(false);
+            showOpError("Create Worktree", e);
+        });
+}
+
+void MainWindow::onMergeBackWorktree(const QString &path) {
+    if (!ensureRepoSelected())
+        return;
+
+    // Get target branches from main repo
+    const QString repoPath = m_repos->selectedPath();
+    runBackground<QStringList>(
+        this,
+        [repoPath] {
+            QStringList refs;
+            GitRunner git;
+            GitResult r = git.run({"branch", "--format=%(refname:short)"}, repoPath);
+            if (r.ok())
+                refs << r.stdoutText.split('\n', Qt::SkipEmptyParts);
+            return refs;
+        },
+        [this, path](const QStringList &branches) {
+            // Get the worktree's current branch
+            GitRunner git;
+            QString gitDir = git.resolveGitDir(path);
+            GitResult r = git.run({"branch", "--show-current"}, gitDir);
+            QString currentBranch = r.ok() ? r.stdoutText.trimmed() : QString();
+
+            auto *dlg = new MergeBackDialog(path, branches, this);
+            if (!currentBranch.isEmpty())
+                dlg->setSourceBranch(currentBranch);
+            dlg->setAttribute(Qt::WA_DeleteOnClose);
+            connect(dlg, &MergeBackDialog::accepted, this, [this, path](const QString &sourceBranch, const QString &targetBranch,
+                                                                          MergeBackDialog::Strategy strategy, bool deleteAfterMerge, bool abortOnConflict) {
+                mergeBackWorktree(path, sourceBranch, targetBranch, strategy, deleteAfterMerge, abortOnConflict);
+            });
+            dlg->show();
+        },
+        [this](const QString &e) { showOpError("Get Branches", e); });
+}
+
+void MainWindow::mergeBackWorktree(const QString &path, const QString &sourceBranch, const QString &targetBranch,
+                                   MergeBackDialog::Strategy strategy, bool deleteAfterMerge, bool abortOnConflict) {
+    if (!ensureRepoSelected())
+        return;
+
+    const QString mainRepoPath = m_repos->selectedPath();
+    setBusy(true);
+    showStatus("Merging back...", false);
+
+    runBackgroundVoid(
+        this,
+        [mainRepoPath, targetBranch, strategy, abortOnConflict] {
+            GitRunner git;
+            // Ensure we have the latest
+            git.run({"fetch", "origin", targetBranch}, mainRepoPath);
+
+            QStringList mergeArgs;
+            switch (strategy) {
+            case MergeBackDialog::Rebase:
+                mergeArgs = {"rebase", "origin/" + targetBranch};
+                break;
+            case MergeBackDialog::Squash:
+                mergeArgs = {"merge", "--squash", "origin/" + targetBranch};
+                break;
+            case MergeBackDialog::FastForwardOnly:
+                mergeArgs = {"merge", "--ff-only", "origin/" + targetBranch};
+                break;
+            case MergeBackDialog::Merge:
+            default:
+                mergeArgs = {"merge", "--no-ff", "origin/" + targetBranch};
+                break;
+            }
+
+            GitResult r = git.run(mergeArgs, mainRepoPath);
+            if (!r.ok()) {
+                if (abortOnConflict) {
+                    git.run({"merge", "--abort"}, mainRepoPath);
+                    git.run({"rebase", "--abort"}, mainRepoPath);
+                }
+                throw GitException(GitService::formatGitError(r));
+            }
+        },
+        [this, path, deleteAfterMerge] {
+            setBusy(false);
+            showStatus("Merge back completed", false);
+            refreshWorktreePanel();
+            if (deleteAfterMerge) {
+                removeWorktree(path, true, false);
+            } else {
+                // Refresh the main repo tab
+                refreshWorktreePanel();
+            }
+        },
+        [this](const QString &e) {
+            setBusy(false);
+            showOpError("Merge Back", e);
+        });
+}
+
+void MainWindow::onRemoveWorktree(const QString &path) {
+    confirmAndRemoveWorktree(path);
+}
+
+void MainWindow::onTabRemoveWorktreeRequested(int repoIndex) {
+    const RepositoryEntry r = m_repos->repositories().at(repoIndex);
+    confirmAndRemoveWorktree(r.path);
+}
+
+void MainWindow::confirmAndRemoveWorktree(const QString &path) {
+    if (!ensureRepoSelected())
+        return;
+
+    // Check if dirty
+    GitRunner git;
+    QString gitDir = git.resolveGitDir(path);
+    GitResult r = git.run({"status", "--porcelain", "--untracked-files=no"}, gitDir);
+    bool dirty = !r.stdoutText.trimmed().isEmpty();
+
+    if (dirty) {
+        QMessageBox msg(this);
+        msg.setWindowTitle("Worktree has uncommitted changes");
+        msg.setText("The worktree has uncommitted changes. How would you like to proceed?");
+        QPushButton *stashBtn = msg.addButton("Stash & Remove", QMessageBox::AcceptRole);
+        QPushButton *forceBtn = msg.addButton("Force Remove", QMessageBox::DestructiveRole);
+        msg.addButton("Cancel", QMessageBox::RejectRole);
+        msg.exec();
+
+        if (msg.clickedButton() == stashBtn) {
+            // Stash then remove
+            removeWorktree(path, false, true);
+        } else if (msg.clickedButton() == forceBtn) {
+            // Force remove
+            removeWorktree(path, true, false);
+        }
+        // Cancel does nothing
+    } else {
+        // Clean - just remove
+        removeWorktree(path, false, false);
+    }
+}
+
+void MainWindow::removeWorktree(const QString &path, bool force, bool stashFirst) {
+    if (!ensureRepoSelected())
+        return;
+
+    setBusy(true);
+    showStatus("Removing worktree...", false);
+
+    runBackgroundVoid(
+        this,
+        [path, force, stashFirst] {
+            if (stashFirst) {
+                GitRunner git;
+                QString gitDir = git.resolveGitDir(path);
+                git.run({"stash", "push", "-u"}, gitDir);
+            }
+            // Use the main repo's GitService to remove the worktree
+            // We need to find the main repo path first
+            GitRunner git;
+            QString gitDir = git.resolveGitDir(path);
+            // Check if there's a commondir to find main repo
+            QFile commondir(gitDir + "/commondir");
+            QString mainRepoPath;
+            if (commondir.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                QString rel = commondir.readAll().trimmed();
+                commondir.close();
+                if (!rel.isEmpty()) {
+                    QFileInfo fi(gitDir);
+                    mainRepoPath = fi.absolutePath() + "/" + rel;
+                }
+            }
+            if (mainRepoPath.isEmpty()) {
+                // Fallback: use the path's parent or current repo
+                mainRepoPath = QFileInfo(path).absolutePath();
+            }
+            QStringList args = {"worktree", "remove"};
+            if (force) args << "--force";
+            args << path;
+            git.run(args, mainRepoPath);
+        },
+        [this, path] {
+            setBusy(false);
+            showStatus("Worktree removed", false);
+            refreshWorktreePanel();
+            // If this worktree was open as a tab, close it
+            for (int i = m_repos->repositories().size() - 1; i >= 0; --i) {
+                if (m_repos->repositories().at(i).path == path) {
+                    m_repos->removeRepository(i);
+                    break;
+                }
+            }
+        },
+        [this](const QString &e) {
+            setBusy(false);
+            showOpError("Remove Worktree", e);
+        });
+}
+
+void MainWindow::onLockWorktree(const QString &path) {
+    if (!ensureRepoSelected())
+        return;
+
+    setBusy(true);
+    runBackgroundVoid(
+        this,
+        [path] {
+            GitRunner git;
+            QString gitDir = git.resolveGitDir(path);
+            git.run({"worktree", "lock", path}, gitDir);
+        },
+        [this, path] {
+            setBusy(false);
+            showStatus("Worktree locked", false);
+            refreshWorktreePanel();
+        },
+        [this](const QString &e) { setBusy(false); showOpError("Lock Worktree", e); });
+}
+
+void MainWindow::onUnlockWorktree(const QString &path) {
+    if (!ensureRepoSelected())
+        return;
+
+    setBusy(true);
+    runBackgroundVoid(
+        this,
+        [path] {
+            GitRunner git;
+            QString gitDir = git.resolveGitDir(path);
+            git.run({"worktree", "unlock", path}, gitDir);
+        },
+        [this, path] {
+            setBusy(false);
+            showStatus("Worktree unlocked", false);
+            refreshWorktreePanel();
+        },
+        [this](const QString &e) { setBusy(false); showOpError("Unlock Worktree", e); });
+}
+
+void MainWindow::onOpenWorktree(const QString &path) {
+    // Open worktree in a new window by adding it as a repository
+    m_repos->addRepository(path);
+}
+
+void MainWindow::onTabMergeBackRequested(int repoIndex) {
+    const RepositoryEntry r = m_repos->repositories().at(repoIndex);
+    onMergeBackWorktree(r.path);
 }

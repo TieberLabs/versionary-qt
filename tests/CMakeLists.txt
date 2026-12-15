@@ -40,6 +40,13 @@ add_versionary_test(test_diffhighlight)
 add_versionary_test(test_giterror)
 add_versionary_test(test_worktree)
 
+# Worktree panel UI + lifecycle tests
+add_versionary_test(test_worktreeutils)
+add_versionary_test(test_worktreemodel)
+add_versionary_test(test_worktreecreatedialog)
+add_versionary_test(test_mergebackdialog)
+add_versionary_test(test_worktreelifecycle)
+
 if(WIN32)
   # test_layout's splitter geometry assertions fail on Windows CI (see
   # run history). Still built for compile coverage, just never executed

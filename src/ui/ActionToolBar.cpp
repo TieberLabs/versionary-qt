@@ -25,6 +25,8 @@ ActionToolBar::ActionToolBar(RepoManager *repos, RepoHeaderWidget *header, QWidg
     addSeparator();
     add("Add Branch", "⑂+", &ActionToolBar::addBranchRequested);
     addSeparator();
+    add("Worktrees", "🌱", &ActionToolBar::worktreeRequested);
+    addSeparator();
     add("Settings", "⚙", &ActionToolBar::settingsRequested);
     addSeparator();
     add("Buy me a coffee", "☕", &ActionToolBar::coffeeRequested);

@@ -23,4 +23,5 @@ signals:
     void addBranchRequested();
     void settingsRequested();
     void coffeeRequested();
+    void worktreeRequested();
 };
