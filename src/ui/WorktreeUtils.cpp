@@ -48,11 +48,11 @@ QList<WorktreeInfo> parseWorktreeList(const QString &output) {
 QStringList buildAddArgs(const QString &path, const QString &ref, bool newBranch, const QString &startPoint) {
     QStringList args = {"worktree", "add"};
     if (newBranch)
+        // No path argument: git then creates a directory named after the
+        // branch in the current working directory (valid git syntax).
         args << "-b" << ref << (startPoint.isEmpty() ? "HEAD" : startPoint);
     else
         args << path << ref;
-    if (!newBranch)
-        args.insert(2, path); // insert path after "add"
     return args;
 }
 
@@ -66,8 +66,13 @@ QStringList buildRemoveArgs(const QString &path, bool force) {
 
 bool isWorktreeDirty(const QString &worktreePath, const QString &repoPath) {
     GitRunner git;
-    QString gitDir = repoPath.isEmpty() ? git.resolveGitDir(worktreePath) : repoPath;
-    const GitResult r = git.run({"status", "--porcelain", "--untracked-files=no"}, gitDir);
+    // `git status` must run inside the worktree's WORKING directory: run from
+    // the gitdir (what resolveGitDir returns for a linked worktree) it fails
+    // with "must be run in a work tree", which would make everything look
+    // clean. Untracked files count too — `git worktree remove` refuses them,
+    // so the guard must see them.
+    const QString cwd = repoPath.isEmpty() ? worktreePath : repoPath;
+    const GitResult r = git.run({"status", "--porcelain"}, cwd);
     if (!r.ok())
         return false; // Conservative: assume clean if git fails
     return !r.stdoutText.trimmed().isEmpty();
@@ -75,7 +80,8 @@ bool isWorktreeDirty(const QString &worktreePath, const QString &repoPath) {
 
 void getAheadBehind(const QString &worktreePath, const QString &branch, int &ahead, int &behind, QString &upstream) {
     GitRunner git;
-    const QString gitDir = git.resolveGitDir(worktreePath);
+    // Run from the worktree's working directory (valid for repo-level ops).
+    const QString cwd = worktreePath;
     ahead = 0;
     behind = 0;
     upstream.clear();
@@ -84,7 +90,7 @@ void getAheadBehind(const QString &worktreePath, const QString &branch, int &ahe
         return; // Detached HEAD
 
     // Get upstream branch
-    const GitResult up = git.run({"rev-parse", "--abbrev-ref", "--symbolic-full-name", branch + "@{u}"}, gitDir);
+    const GitResult up = git.run({"rev-parse", "--abbrev-ref", "--symbolic-full-name", branch + "@{u}"}, cwd);
     if (up.ok() && !up.stdoutText.trimmed().isEmpty()) {
         upstream = up.stdoutText.trimmed();
     }
@@ -93,7 +99,7 @@ void getAheadBehind(const QString &worktreePath, const QString &branch, int &ahe
         return;
 
     // Get ahead/behind counts
-    const GitResult ab = git.run({"rev-list", "--left-right", "--count", branch + "..." + upstream}, gitDir);
+    const GitResult ab = git.run({"rev-list", "--left-right", "--count", branch + "..." + upstream}, cwd);
     if (!ab.ok())
         return;
 

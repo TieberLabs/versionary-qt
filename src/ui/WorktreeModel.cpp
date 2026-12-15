@@ -13,6 +13,7 @@ QVariant WorktreeModel::data(const QModelIndex &index, int role) const {
         return QVariant();
 
     const WorktreeInfo &w = m_worktrees.at(index.row());
+    const QVariantMap st = index.row() < m_status.size() ? m_status.at(index.row()) : QVariantMap();
 
     switch (role) {
     case PathRole:
@@ -25,22 +26,24 @@ QVariant WorktreeModel::data(const QModelIndex &index, int role) const {
         // The first worktree is typically the main repo
         return index.row() == 0;
     case DirtyRole:
-        return w.bare; // placeholder - updated via updateStatus
+        return st.value("dirty", false).toBool();
     case AheadRole:
-        return 0; // placeholder
+        return st.value("ahead", 0).toInt();
     case BehindRole:
-        return 0; // placeholder
+        return st.value("behind", 0).toInt();
     case UpstreamRole:
-        return QString(); // placeholder
+        return st.value("upstream").toString();
     case MergingRole:
-        return false; // placeholder
+        return st.value("merging", false).toBool();
     case RebasingRole:
-        return false; // placeholder
+        return st.value("rebasing", false).toBool();
     case LockedRole:
         return w.locked;
     case PrunableRole:
         return w.prunable;
     case DetachedOidRole:
+        if (st.contains("detachedOid"))
+            return st.value("detachedOid").toString();
         return w.branch.isEmpty() ? w.commit : QString();
     case DisplayNameRole: {
         QFileInfo fi(w.path);
@@ -80,6 +83,7 @@ QHash<int, QByteArray> WorktreeModel::roleNames() const {
 void WorktreeModel::setWorktrees(const QList<WorktreeInfo> &worktrees) {
     beginResetModel();
     m_worktrees = worktrees;
+    m_status = QVector<QVariantMap>(worktrees.size());
     endResetModel();
     emit worktreesChanged();
 }
@@ -87,6 +91,7 @@ void WorktreeModel::setWorktrees(const QList<WorktreeInfo> &worktrees) {
 void WorktreeModel::clear() {
     beginResetModel();
     m_worktrees.clear();
+    m_status.clear();
     endResetModel();
     emit worktreesChanged();
 }
@@ -96,24 +101,35 @@ void WorktreeModel::updateStatus(int row, const QVariantMap &status) {
         return;
 
     QModelIndex idx = index(row, 0);
+    QVariantMap &stored = m_status[row];
     QVector<int> roles;
     if (status.contains("dirty")) {
+        stored["dirty"] = status.value("dirty");
         roles << DirtyRole;
     }
     if (status.contains("ahead")) {
+        stored["ahead"] = status.value("ahead");
         roles << AheadRole;
     }
     if (status.contains("behind")) {
+        stored["behind"] = status.value("behind");
         roles << BehindRole;
     }
     if (status.contains("upstream")) {
+        stored["upstream"] = status.value("upstream");
         roles << UpstreamRole;
     }
     if (status.contains("merging")) {
+        stored["merging"] = status.value("merging");
         roles << MergingRole;
     }
     if (status.contains("rebasing")) {
+        stored["rebasing"] = status.value("rebasing");
         roles << RebasingRole;
+    }
+    if (status.contains("detachedOid")) {
+        stored["detachedOid"] = status.value("detachedOid");
+        roles << DetachedOidRole;
     }
     if (!roles.isEmpty())
         emit dataChanged(idx, idx, roles);

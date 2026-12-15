@@ -112,22 +112,22 @@ private slots:
         const QString wtPath = m_tmp->path() + "/worktree-edit";
         m_git->addWorktree(wtPath, "edit-branch", true, "main");
 
-        // Make changes in worktree
+        // Make changes in worktree. Worktree-internal operations must run
+        // from the worktree's WORKING directory, not from its gitdir.
         GitRunner git;
-        QString gitDir = git.resolveGitDir(wtPath);
 
         QFile f(wtPath + "/edit.txt");
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
         f.write("edited content\n");
         f.close();
 
-        GitResult r = git.run({"add", "."}, gitDir);
+        GitResult r = git.run({"add", "."}, wtPath);
         QVERIFY(r.ok());
-        r = git.run({"commit", "-m", "Edit in worktree"}, gitDir);
+        r = git.run({"commit", "-m", "Edit in worktree"}, wtPath);
         QVERIFY(r.ok());
 
         // Verify commit exists
-        r = git.run({"log", "--oneline", "-1"}, gitDir);
+        r = git.run({"log", "--oneline", "-1"}, wtPath);
         QVERIFY(r.ok());
         QVERIFY(r.stdoutText.contains("Edit in worktree"));
     }
@@ -138,15 +138,14 @@ private slots:
         m_git->addWorktree(wtPath, "merge-branch", true, "main");
 
         GitRunner git;
-        QString gitDir = git.resolveGitDir(wtPath);
 
         QFile f(wtPath + "/merge-feature.txt");
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
         f.write("merge feature\n");
         f.close();
-        git.run({"add", "."}, gitDir);
-        git.run({"commit", "-m", "Merge feature"}, gitDir);
-        git.run({"push", "origin", "merge-branch:merge-branch"}, gitDir);
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Merge feature"}, wtPath).ok());
+        QVERIFY(git.run({"push", "origin", "merge-branch:merge-branch"}, wtPath).ok());
 
         // Switch back to main repo and merge
         m_git->setRepoPath(m_work);
@@ -224,9 +223,8 @@ private slots:
 
         // Commit changes
         GitRunner git;
-        QString gitDir = git.resolveGitDir(wtPath);
-        git.run({"add", "."}, gitDir);
-        git.run({"commit", "-m", "Commit dirty"}, gitDir);
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Commit dirty"}, wtPath).ok());
 
         // Should be clean again
         QVERIFY(!WorktreeUtils::isWorktreeDirty(wtPath));
@@ -236,43 +234,65 @@ private slots:
         const QString wtPath = m_tmp->path() + "/worktree-aheadbehind";
         m_git->addWorktree(wtPath, "ahead-behind", true, "main");
 
-        // Make commits in worktree
+        // Make commits in worktree (working dir, not gitdir)
         GitRunner git;
-        QString gitDir = git.resolveGitDir(wtPath);
 
         QFile f1(wtPath + "/ahead1.txt");
         QVERIFY(f1.open(QIODevice::WriteOnly | QIODevice::Text));
         f1.write("ahead1\n");
         f1.close();
-        git.run({"add", "."}, gitDir);
-        git.run({"commit", "-m", "Ahead 1"}, gitDir);
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Ahead 1"}, wtPath).ok());
 
         QFile f2(wtPath + "/ahead2.txt");
         QVERIFY(f2.open(QIODevice::WriteOnly | QIODevice::Text));
         f2.write("ahead2\n");
         f2.close();
-        git.run({"add", "."}, gitDir);
-        git.run({"commit", "-m", "Ahead 2"}, gitDir);
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Ahead 2"}, wtPath).ok());
 
-        // Push to create upstream
-        git.run({"push", "origin", "ahead-behind:ahead-behind"}, gitDir);
+        // Push with -u to create the upstream AND set tracking
+        // (local == upstream -> 0/0 so far)
+        QVERIFY(git.run({"push", "-u", "origin", "ahead-behind"}, wtPath).ok());
 
-        // Now make a commit in main to be behind
-        m_git->setRepoPath(m_work);
-        QFile f3(m_work + "/main-commit.txt");
+        // Two more local commits -> 2 ahead of the upstream
+        QFile f3(wtPath + "/ahead3.txt");
         QVERIFY(f3.open(QIODevice::WriteOnly | QIODevice::Text));
-        f3.write("main commit\n");
+        f3.write("ahead3\n");
         f3.close();
-        git.run({"add", "."}, m_work);
-        git.run({"commit", "-m", "Main commit"}, m_work);
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Ahead 3"}, wtPath).ok());
+        QFile f4(wtPath + "/ahead4.txt");
+        QVERIFY(f4.open(QIODevice::WriteOnly | QIODevice::Text));
+        f4.write("ahead4\n");
+        f4.close();
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Ahead 4"}, wtPath).ok());
+
+        // Advance the upstream from a second clone -> 1 behind
+        const QString clonePath = m_tmp->path() + "/ahead-clone";
+        QVERIFY(git.run({"clone", "--branch", "ahead-behind", m_tmp->path() + "/remote.git",
+                         clonePath}, m_tmp->path()).ok());
+        QVERIFY(git.run({"config", "user.name", "Other User"}, clonePath).ok());
+        QVERIFY(git.run({"config", "user.email", "other@test.com"}, clonePath).ok());
+        QFile f5(clonePath + "/upstream-commit.txt");
+        QVERIFY(f5.open(QIODevice::WriteOnly | QIODevice::Text));
+        f5.write("upstream commit\n");
+        f5.close();
+        QVERIFY(git.run({"add", "."}, clonePath).ok());
+        QVERIFY(git.run({"commit", "-m", "Upstream commit"}, clonePath).ok());
+        QVERIFY(git.run({"push", "origin", "ahead-behind"}, clonePath).ok());
+
+        // Refresh the remote-tracking ref so the local repo sees the new upstream commit
+        QVERIFY(git.run({"fetch", "origin"}, wtPath).ok());
 
         // Check ahead/behind
         int ahead = 0, behind = 0;
         QString upstream;
         WorktreeUtils::getAheadBehind(wtPath, "ahead-behind", ahead, behind, upstream);
 
-        QVERIFY(ahead >= 2); // At least 2 ahead
-        QVERIFY(behind >= 1); // At least 1 behind
+        QCOMPARE(ahead, 2);
+        QCOMPARE(behind, 1);
         QCOMPARE(upstream, QString("origin/ahead-behind"));
     }
 
@@ -292,17 +312,16 @@ private slots:
         m_git->addWorktree(wtPath, "full-lifecycle", true, "main");
         QVERIFY(QDir(wtPath).exists());
 
-        // EDIT - make changes in worktree
+        // EDIT - make changes in worktree (working dir, not gitdir)
         GitRunner git;
-        QString gitDir = git.resolveGitDir(wtPath);
 
         QFile f(wtPath + "/lifecycle.txt");
         QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
         f.write("lifecycle content\n");
         f.close();
-        git.run({"add", "."}, gitDir);
-        git.run({"commit", "-m", "Lifecycle commit"}, gitDir);
-        git.run({"push", "origin", "full-lifecycle:full-lifecycle"}, gitDir);
+        QVERIFY(git.run({"add", "."}, wtPath).ok());
+        QVERIFY(git.run({"commit", "-m", "Lifecycle commit"}, wtPath).ok());
+        QVERIFY(git.run({"push", "origin", "full-lifecycle:full-lifecycle"}, wtPath).ok());
 
         // VERIFY worktree has changes
         QVERIFY(!WorktreeUtils::isWorktreeDirty(wtPath));
@@ -328,13 +347,11 @@ private slots:
         const QString wtPath = m_tmp->path() + "/worktree-lock";
         m_git->addWorktree(wtPath, "lock-branch", true, "main");
 
-        // Lock
-        m_git->unlockWorktree(wtPath); // Ensure unlocked first
+        // A freshly created worktree is unlocked
         QVERIFY(!m_git->isWorktreeLocked(wtPath));
 
         GitRunner git;
-        QString gitDir = git.resolveGitDir(wtPath);
-        git.run({"worktree", "lock", wtPath}, gitDir);
+        QVERIFY(git.run({"worktree", "lock", wtPath}, wtPath).ok());
 
         QVERIFY(m_git->isWorktreeLocked(wtPath));
 

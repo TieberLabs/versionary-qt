@@ -898,23 +898,24 @@ void MainWindow::refreshWorktreeStatus(int row, const QString &worktreePath) {
             QString gitDir = git.resolveGitDir(worktreePath);
             QString branch;
 
-            // Get current branch
-            GitResult r = git.run({"branch", "--show-current"}, gitDir);
+            // Get current branch (run in the worktree's working directory:
+            // the gitdir cwd breaks worktree-requiring commands)
+            GitResult r = git.run({"branch", "--show-current"}, worktreePath);
             if (r.ok())
                 branch = r.stdoutText.trimmed();
 
             // Check dirty
-            r = git.run({"status", "--porcelain", "--untracked-files=no"}, gitDir);
+            r = git.run({"status", "--porcelain"}, worktreePath);
             status["dirty"] = !r.stdoutText.trimmed().isEmpty();
 
             // Get ahead/behind
             if (!branch.isEmpty()) {
-                r = git.run({"rev-parse", "--abbrev-ref", "--symbolic-full-name", branch + "@{u}"}, gitDir);
+                r = git.run({"rev-parse", "--abbrev-ref", "--symbolic-full-name", branch + "@{u}"}, worktreePath);
                 if (r.ok() && !r.stdoutText.trimmed().isEmpty()) {
                     QString upstream = r.stdoutText.trimmed();
                     status["upstream"] = upstream;
 
-                    r = git.run({"rev-list", "--left-right", "--count", branch + "..." + upstream}, gitDir);
+                    r = git.run({"rev-list", "--left-right", "--count", branch + "..." + upstream}, worktreePath);
                     if (r.ok()) {
                         QStringList parts = r.stdoutText.trimmed().split('\t');
                         if (parts.size() == 2) {
@@ -931,7 +932,7 @@ void MainWindow::refreshWorktreeStatus(int row, const QString &worktreePath) {
 
             // Check detached HEAD
             if (branch.isEmpty()) {
-                r = git.run({"rev-parse", "--short", "HEAD"}, gitDir);
+                r = git.run({"rev-parse", "--short", "HEAD"}, worktreePath);
                 if (r.ok()) {
                     status["detachedOid"] = r.stdoutText.trimmed().left(7);
                 }
@@ -1029,8 +1030,7 @@ void MainWindow::onMergeBackWorktree(const QString &path) {
         [this, path](const QStringList &branches) {
             // Get the worktree's current branch
             GitRunner git;
-            QString gitDir = git.resolveGitDir(path);
-            GitResult r = git.run({"branch", "--show-current"}, gitDir);
+            GitResult r = git.run({"branch", "--show-current"}, path);
             QString currentBranch = r.ok() ? r.stdoutText.trimmed() : QString();
 
             auto *dlg = new MergeBackDialog(path, branches, this);
@@ -1118,11 +1118,12 @@ void MainWindow::confirmAndRemoveWorktree(const QString &path) {
     if (!ensureRepoSelected())
         return;
 
-    // Check if dirty
+    // Check if dirty — `git status` must run in the worktree's working
+    // directory (from the gitdir it fails and everything looks clean), and
+    // untracked files count: `git worktree remove` refuses those too.
     GitRunner git;
-    QString gitDir = git.resolveGitDir(path);
-    GitResult r = git.run({"status", "--porcelain", "--untracked-files=no"}, gitDir);
-    bool dirty = !r.stdoutText.trimmed().isEmpty();
+    GitResult r = git.run({"status", "--porcelain"}, path);
+    bool dirty = r.ok() && !r.stdoutText.trimmed().isEmpty();
 
     if (dirty) {
         QMessageBox msg(this);
@@ -1159,8 +1160,8 @@ void MainWindow::removeWorktree(const QString &path, bool force, bool stashFirst
         [path, force, stashFirst] {
             if (stashFirst) {
                 GitRunner git;
-                QString gitDir = git.resolveGitDir(path);
-                git.run({"stash", "push", "-u"}, gitDir);
+                // stash operates on the worktree's working directory
+                git.run({"stash", "push", "-u"}, path);
             }
             // Use the main repo's GitService to remove the worktree
             // We need to find the main repo path first
@@ -1213,8 +1214,7 @@ void MainWindow::onLockWorktree(const QString &path) {
         this,
         [path] {
             GitRunner git;
-            QString gitDir = git.resolveGitDir(path);
-            git.run({"worktree", "lock", path}, gitDir);
+            git.run({"worktree", "lock", path}, path);
         },
         [this, path] {
             setBusy(false);
@@ -1233,8 +1233,7 @@ void MainWindow::onUnlockWorktree(const QString &path) {
         this,
         [path] {
             GitRunner git;
-            QString gitDir = git.resolveGitDir(path);
-            git.run({"worktree", "unlock", path}, gitDir);
+            git.run({"worktree", "unlock", path}, path);
         },
         [this, path] {
             setBusy(false);

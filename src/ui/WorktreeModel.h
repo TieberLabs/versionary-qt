@@ -3,6 +3,7 @@
 #include "models/GitTypes.h"
 #include <QAbstractListModel>
 #include <QList>
+#include <QVector>
 
 class GitService;
 
@@ -45,4 +46,7 @@ signals:
 
 private:
     QList<WorktreeInfo> m_worktrees;
+    // Per-row status maps set via updateStatus() (dirty/ahead/behind/
+    // upstream/merging/rebasing/detachedOid); kept in sync with m_worktrees.
+    QVector<QVariantMap> m_status;
 };

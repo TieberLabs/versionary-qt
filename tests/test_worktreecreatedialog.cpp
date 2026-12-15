@@ -20,19 +20,14 @@ private slots:
         QStringList tags = {"v1.0.0"};
         WorktreeCreateDialog dlg(branches, tags);
 
-        // Set destination
-        dlg.findChild<QLineEdit *>()->setText("/tmp/worktree");
-        // Enable new branch
-        QCheckBox *newBranchCheck = dlg.findChild<QCheckBox *>("", Qt::FindDirectChildrenOnly);
-        // Find the "Create new branch" checkbox
-        QList<QCheckBox *> checkboxes = dlg.findChildren<QCheckBox *>();
-        QVERIFY(checkboxes.size() >= 2); // newBranchCheck + checkoutCheck
-        checkboxes[0]->setChecked(true); // Create new branch
-
-        QLineEdit *branchEdit = dlg.findChild<QLineEdit *>("", Qt::FindDirectChildrenOnly);
-        QList<QLineEdit *> edits = dlg.findChildren<QLineEdit *>();
-        QVERIFY(edits.size() >= 2); // destEdit + branchEdit
-        edits[1]->setText("new-feature"); // branch name
+        // The editable source combo owns an internal QLineEdit, so look
+        // widgets up by objectName instead of by child order.
+        QVERIFY(dlg.findChild<QLineEdit *>("destEdit"));
+        QVERIFY(dlg.findChild<QCheckBox *>("newBranchCheck"));
+        QVERIFY(dlg.findChild<QLineEdit *>("branchEdit"));
+        dlg.findChild<QLineEdit *>("destEdit")->setText("/tmp/worktree");
+        dlg.findChild<QCheckBox *>("newBranchCheck")->setChecked(true); // Create new branch
+        dlg.findChild<QLineEdit *>("branchEdit")->setText("new-feature"); // branch name
 
         QVERIFY(dlg.newBranch());
         QCOMPARE(dlg.sourceRef(), QString("new-feature"));
@@ -46,10 +41,9 @@ private slots:
         QStringList tags = {"v1.0.0"};
         WorktreeCreateDialog dlg(branches, tags);
 
-        QList<QLineEdit *> edits = dlg.findChildren<QLineEdit *>();
-        edits[0]->setText("/tmp/worktree"); // destination
+        dlg.findChild<QLineEdit *>("destEdit")->setText("/tmp/worktree"); // destination
 
-        QComboBox *sourceCombo = dlg.findChild<QComboBox *>();
+        QComboBox *sourceCombo = dlg.findChild<QComboBox *>("sourceCombo");
         QVERIFY(sourceCombo);
         sourceCombo->setCurrentText("feature-branch");
 
@@ -67,11 +61,8 @@ private slots:
         // No destination set
         QVERIFY(dlg.destinationPath().isEmpty());
 
-        QList<QCheckBox *> checkboxes = dlg.findChildren<QCheckBox *>();
-        checkboxes[0]->setChecked(true); // Create new branch
-
-        QList<QLineEdit *> edits = dlg.findChildren<QLineEdit *>();
-        edits[1]->setText("new-branch"); // branch name
+        dlg.findChild<QCheckBox *>("newBranchCheck")->setChecked(true); // Create new branch
+        dlg.findChild<QLineEdit *>("branchEdit")->setText("new-branch"); // branch name
 
         // Should not be valid without destination
         // The OK button should be disabled

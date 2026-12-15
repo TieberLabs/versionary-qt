@@ -17,6 +17,7 @@ void WorktreeCreateDialog::setupUi(const QStringList &branches, const QStringLis
 
     // Source (branch/tag/commit)
     m_sourceCombo = new QComboBox(this);
+    m_sourceCombo->setObjectName("sourceCombo");
     m_sourceCombo->setEditable(true);
     m_sourceCombo->addItems(branches);
     m_sourceCombo->addItems(tags);
@@ -24,10 +25,12 @@ void WorktreeCreateDialog::setupUi(const QStringList &branches, const QStringLis
 
     // New branch checkbox
     m_newBranchCheck = new QCheckBox("Create new branch", this);
+    m_newBranchCheck->setObjectName("newBranchCheck");
     m_newBranchCheck->setChecked(false);
 
     // Branch name (for new branch)
     m_branchEdit = new QLineEdit(this);
+    m_branchEdit->setObjectName("branchEdit");
     m_branchEdit->setPlaceholderText("New branch name");
     m_branchEdit->setEnabled(false);
 
@@ -43,6 +46,7 @@ void WorktreeCreateDialog::setupUi(const QStringList &branches, const QStringLis
     // Destination path
     auto *destLayout = new QHBoxLayout();
     m_destEdit = new QLineEdit(this);
+    m_destEdit->setObjectName("destEdit");
     m_destEdit->setPlaceholderText("Destination directory");
     auto *browseBtn = new QPushButton("Browse…", this);
     connect(browseBtn, &QPushButton::clicked, this, [this] {
@@ -65,6 +69,7 @@ void WorktreeCreateDialog::setupUi(const QStringList &branches, const QStringLis
 
     // Checkout checkbox
     m_checkoutCheck = new QCheckBox("Checkout after creation", this);
+    m_checkoutCheck->setObjectName("checkoutCheck");
     m_checkoutCheck->setChecked(true);
 
     // Buttons
