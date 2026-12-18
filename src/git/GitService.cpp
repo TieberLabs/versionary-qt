@@ -29,7 +29,11 @@ struct GitService::TransportPlan {
 GitService::GitService(AuthStore *auth, SshStore *ssh, ApiClient *api, QObject *parent)
     : QObject(parent), m_auth(auth), m_ssh(ssh), m_api(api) {}
 
-void GitService::setRepoPath(const QString &path) { m_repo = path; }
+void GitService::setRepoPath(const QString &path) {
+    if (path != m_repo)
+        clearRebaseEditor(); // assets from the previous repo are stale
+    m_repo = path;
+}
 
 void GitService::requireRepo() const {
     if (m_repo.isEmpty())
@@ -75,9 +79,9 @@ QString GitService::normalizeRelPath(const QString &path) {
 }
 
 GitResult GitService::runOrThrow(const QStringList &args, const QProcessEnvironment &env,
-                                 const QByteArray &input) {
+                                 const QByteArray &input, bool allowEditors) {
     requireRepo();
-    const GitResult r = m_git.run(args, m_repo, env, input);
+    const GitResult r = m_git.run(args, m_repo, env, input, 120000, allowEditors);
     if (!r.ok())
         throw GitException(formatGitError(r));
     return r;

@@ -24,7 +24,8 @@ public:
 
     GitResult run(const QStringList &args, const QString &cwd,
                   const QProcessEnvironment &env = QProcessEnvironment(),
-                  const QByteArray &input = {}, int timeoutMs = 120000);
+                  const QByteArray &input = {}, int timeoutMs = 120000,
+                  bool allowEditors = false);
 
     // Long operations with live stderr streaming (for --progress UIs) and
     // cooperative cancellation. Single attempt, no lock retry.
