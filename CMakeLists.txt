@@ -38,8 +38,10 @@ if(PkgConfig_FOUND)
   pkg_check_modules(HUNSPELL QUIET IMPORTED_TARGET hunspell)
 endif()
 if(NOT HUNSPELL_FOUND)
-  find_path(HUNSPELL_INCLUDE_DIR hunspell/hunspell.hxx)
-  find_library(HUNSPELL_LIBRARY NAMES hunspell)
+  find_path(HUNSPELL_INCLUDE_DIR hunspell/hunspell.hxx
+    HINTS /opt/homebrew/opt/hunspell/include /usr/local/opt/hunspell/include)
+  find_library(HUNSPELL_LIBRARY NAMES hunspell
+    HINTS /opt/homebrew/opt/hunspell/lib /usr/local/opt/hunspell/lib)
   if(HUNSPELL_INCLUDE_DIR AND HUNSPELL_LIBRARY)
     set(HUNSPELL_FOUND TRUE)
     set(HUNSPELL_INCLUDE_DIRS ${HUNSPELL_INCLUDE_DIR})
@@ -161,6 +163,13 @@ if(HUNSPELL_FOUND)
     target_compile_definitions(versionary_core PUBLIC VERSIONARY_HAVE_HUNSPELL)
     if(TARGET PkgConfig::HUNSPELL)
         target_link_libraries(versionary_core PUBLIC PkgConfig::HUNSPELL)
+        # Homebrew's hunspell.pc exposes the .../include/hunspell directory
+        # while the source includes <hunspell/hunspell.hxx>; add both the
+        # advertised include dirs and their parent (plus Homebrew prefixes).
+        target_include_directories(versionary_core PRIVATE
+            ${HUNSPELL_INCLUDE_DIRS}
+            /opt/homebrew/opt/hunspell/include
+            /usr/local/opt/hunspell/include)
     else()
         target_include_directories(versionary_core PRIVATE ${HUNSPELL_INCLUDE_DIRS})
         target_link_libraries(versionary_core PUBLIC ${HUNSPELL_LIBRARIES})
