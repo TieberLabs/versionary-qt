@@ -1,7 +1,10 @@
 #include "HistoryWidget.h"
 #include "AsyncHelper.h"
+#include "CheckoutPrompt.h"
+#include "ConflictDialog.h"
 #include "DiffViewer.h"
 #include "HistoryDelegate.h"
+#include "InteractiveRebaseDialog.h"
 #include "RepoManager.h"
 #include "SideBySideViewer.h"
 #include "git/DiffPatch.h"
@@ -9,11 +12,14 @@
 #include "models/CommitGraph.h"
 #include "models/CommitLogModel.h"
 
+#include <QAbstractItemView>
+#include <QAction>
 #include <QHBoxLayout>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QHash>
 #include <QInputDialog>
 #include <QItemSelectionModel>
 #include <QLabel>
@@ -23,6 +29,8 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollBar>
+#include <QSet>
 #include <QSettings>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -40,6 +48,18 @@ QString withConflictHint(const QString &e) {
         return e;
     return e + "\nResolve conflicts in Changes, then Continue.";
 }
+
+// Git state probed after a failed history operation: whether an operation is
+// in progress and which files it left conflicted.
+struct ConflictProbe {
+    OperationState state;
+    QStringList files;
+};
+
+// Git state after resuming a paused operation with its continue step.
+struct ContinueProbe {
+    OperationState state;
+};
 } // namespace
 
 HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *parent)
@@ -65,8 +85,11 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
     topRow->addWidget(m_search, 1);
     auto *tagBtn = new QPushButton("Create tag", this);
     auto *checkoutBtn = new QPushButton("Checkout commit", this);
+    auto *rebaseBtn = new QPushButton("Interactive Rebase…", this);
+    rebaseBtn->setObjectName("interactiveRebaseButton");
     topRow->addWidget(tagBtn);
     topRow->addWidget(checkoutBtn);
+    topRow->addWidget(rebaseBtn);
     layout->addLayout(topRow);
     m_emptyLabel = new QLabel("No commits yet.", this);
     m_emptyLabel->setProperty("class", "muted");
@@ -77,7 +100,7 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
     auto *splitter = new QSplitter(Qt::Horizontal, this);
     splitter->setObjectName("HistorySplitter");
     m_log = new QListView(splitter);
-    m_log->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_log->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_log->setUniformItemSizes(true);
     m_log->setMouseTracking(true);
     m_log->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -200,11 +223,47 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
     }
     connect(tagBtn, &QPushButton::clicked, this, &HistoryWidget::createTagForSelected);
     connect(checkoutBtn, &QPushButton::clicked, this, &HistoryWidget::checkoutSelected);
+    connect(rebaseBtn, &QPushButton::clicked, this, &HistoryWidget::interactiveRebaseSelected);
     // NOTE: no selectionChanged connection — MainWindow refreshes us after
     // pointing GitService at the new repo (avoids stale overwrites).
 }
 
 void HistoryWidget::refresh() {
+    if (m_repos->selectedPath().isEmpty()) {
+        m_selectedOid.clear();
+        m_currentFile.clear();
+        m_details->clear();
+        m_files->clear();
+        m_diffFileLabel->setText("No file selected");
+        m_diff->setDiff({});
+        m_sideDiff->setDiff({});
+        updateEmptyLabel();
+        return;
+    }
+    // Refreshes now also run on fetch/activation. Keep the selected commit
+    // and the scroll position when it still exists, so a background
+    // refresh does not yank the user back to the top.
+    const QString keepOid = m_selectedOid;
+    const int scroll = m_log->verticalScrollBar()->value();
+    updateScopeButtons();
+    m_model->reload(m_search->text());
+    int keepRow = -1;
+    if (!keepOid.isEmpty()) {
+        for (int row = 0; row < m_model->rowCount(); ++row) {
+            if (m_model->data(m_model->index(row, 0), CommitLogModel::OidRole).toString()
+                == keepOid) {
+                keepRow = row;
+                break;
+            }
+        }
+    }
+    if (keepRow >= 0) {
+        m_selectedOid = keepOid;
+        m_log->setCurrentIndex(m_model->index(keepRow, 0));
+        m_log->verticalScrollBar()->setValue(scroll);
+        updateEmptyLabel();
+        return;
+    }
     m_selectedOid.clear();
     m_currentFile.clear();
     m_details->clear();
@@ -212,12 +271,6 @@ void HistoryWidget::refresh() {
     m_diffFileLabel->setText("No file selected");
     m_diff->setDiff({});
     m_sideDiff->setDiff({});
-    if (m_repos->selectedPath().isEmpty()) {
-        updateEmptyLabel();
-        return;
-    }
-    updateScopeButtons();
-    m_model->reload(m_search->text());
     if (m_model->rowCount() > 0)
         m_log->setCurrentIndex(m_model->index(0, 0));
     updateEmptyLabel();
@@ -319,6 +372,10 @@ void HistoryWidget::showContextMenu(const QPoint &pos) {
     menu.addAction("Cherry-pick here", [&] { cherryPickSelected(); });
     menu.addAction("Revert this commit", [&] { revertSelected(); });
     menu.addAction("Rebase current branch onto this", [&] { rebaseOntoSelected(); });
+    const QList<CommitInfo> selected = selectedCommitsOldestFirst();
+    QAction *interactiveAction =
+        menu.addAction("Interactive Rebase…", [&] { interactiveRebaseSelected(); });
+    interactiveAction->setEnabled(!selected.isEmpty());
     menu.exec(m_log->viewport()->mapToGlobal(pos));
 }
 
@@ -337,11 +394,10 @@ void HistoryWidget::cherryPickSelected() {
             emit branchesChanged();
             emit statusMessage("Cherry-picked " + oid.left(7), false);
         },
-        [this](const QString &e) {
-            emit busyChanged(false);
-            emit statusMessage(withConflictHint(e), true);
-            refresh();
-            emit branchesChanged();
+        [this, oid](const QString &e) {
+            offerConflictRecovery(e, [this, oid] {
+                emit statusMessage("Cherry-picked " + oid.left(7), false);
+            });
         });
 }
 
@@ -389,10 +445,9 @@ void HistoryWidget::rebaseOntoSelected() {
             emit statusMessage("Rebase complete.", false);
         },
         [this](const QString &e) {
-            emit busyChanged(false);
-            emit statusMessage(withConflictHint(e), true);
-            refresh();
-            emit branchesChanged();
+            offerConflictRecovery(e, [this] {
+                emit statusMessage("Rebase complete.", false);
+            });
         });
 }
 
@@ -487,27 +542,305 @@ void HistoryWidget::checkoutSelected() {
         emit statusMessage("Select a commit first", true);
         return;
     }
-    if (QMessageBox::question(this, "Checkout Commit",
-                              "Check out " + m_selectedOid.left(7)
-                                  + "? (detached HEAD)")
-        != QMessageBox::Yes)
-        return;
     const QString oid = m_selectedOid;
+    // Dirty worktree: fold the detached-HEAD confirmation into the
+    // stash prompt instead of asking twice.
+    bool useStash = false;
+    if (GitService::hasUncommittedChanges(m_repos->selectedPath())) {
+        const auto choice = CheckoutPrompt::askStashSwitch(this, oid.left(7), true);
+        if (choice == CheckoutPrompt::Choice::Cancel)
+            return;
+        useStash = (choice == CheckoutPrompt::Choice::StashAndSwitch);
+    } else if (QMessageBox::question(this, "Checkout Commit",
+                                     "Check out " + oid.left(7) + "? (detached HEAD)")
+               != QMessageBox::Yes) {
+        return;
+    }
     emit busyChanged(true);
     // headState() is computed inside the worker so that the blocking
     // `git branch --show-current` / `rev-parse` never run on the GUI thread.
     runBackground<HeadState>(
-        this, [this, oid] {
-            m_git->checkoutRef(oid);
+        this,
+        [this, oid, useStash] {
+            if (useStash)
+                m_git->checkoutWithAutoStash(
+                    oid, QString("Versionary auto-stash before checkout %1").arg(oid.left(7)));
+            else
+                m_git->checkoutRef(oid);
             return m_git->headState();
         },
-        [this](const HeadState &head) {
+        [this, useStash](const HeadState &head) {
             emit busyChanged(false);
             m_repos->setHeadState(head);
             emit branchesChanged();
+            if (useStash)
+                emit statusMessage("Checked out commit (changes restored)", false);
         },
         [this](const QString &e) {
             emit busyChanged(false);
             emit statusMessage(e, true);
+        });
+}
+
+QList<CommitInfo> HistoryWidget::selectedCommitsOldestFirst() const {
+    QSet<QString> selectedOids;
+    if (QItemSelectionModel *selection = m_log->selectionModel()) {
+        for (const QModelIndex &index : selection->selectedRows())
+            selectedOids.insert(m_model->data(index, CommitLogModel::OidRole).toString());
+    }
+
+    // The history log is newest-first; the todo list and its base need the
+    // oldest commit first (git rebase -i order).
+    QList<CommitInfo> selected;
+    const QList<CommitInfo> commits = m_model->allCommits();
+    for (int i = commits.size() - 1; i >= 0; --i) {
+        if (selectedOids.contains(commits.at(i).oid))
+            selected.append(commits.at(i));
+    }
+    return selected;
+}
+
+void HistoryWidget::interactiveRebaseSelected() {
+    const QList<CommitInfo> selected = selectedCommitsOldestFirst();
+    if (selected.isEmpty()) {
+        emit statusMessage("Select one or more commits first", true);
+        return;
+    }
+
+    // A rebase replays everything up to HEAD, so the selection must include
+    // the newest commit and form one contiguous run; otherwise commits would
+    // be dropped silently.
+    const QList<CommitInfo> commits = m_model->allCommits();
+    QSet<QString> selectedOids;
+    for (const CommitInfo &commit : selected)
+        selectedOids.insert(commit.oid);
+
+    bool validSelection = !commits.isEmpty() && selectedOids.contains(commits.first().oid);
+    // The log is newest-first, so HEAD is row 0. The selection must be an
+    // unbroken prefix from HEAD down to the oldest selected commit; a gap or
+    // a missing HEAD would silently drop commits during the rebase.
+    int lastSelected = -1;
+    for (int i = 0; i < commits.size(); ++i) {
+        if (selectedOids.contains(commits.at(i).oid))
+            lastSelected = i;
+    }
+    if (lastSelected < 0) {
+        validSelection = false;
+    } else {
+        for (int i = 0; i <= lastSelected; ++i) {
+            if (!selectedOids.contains(commits.at(i).oid)) {
+                validSelection = false;
+                break;
+            }
+        }
+    }
+    if (!validSelection) {
+        emit statusMessage(
+            "Select a contiguous range that includes the newest commit (HEAD); "
+            "commits outside the selection would be dropped.", true);
+        return;
+    }
+
+    if (selected.first().parents.isEmpty()) {
+        emit statusMessage("Cannot rebase the root commit; select commits after it.", true);
+        return;
+    }
+
+    // Reword needs the full message (subject + body) to prefill the editor.
+    emit busyChanged(true);
+    emit statusMessage("Loading commit messages…", false);
+    runBackground<QHash<QString, QString>>(
+        this,
+        [this, selected] {
+            QHash<QString, QString> messages;
+            for (const CommitInfo &commit : selected)
+                messages.insert(commit.oid, m_git->commitFullMessage(commit.oid));
+            return messages;
+        },
+        [this, selected](const QHash<QString, QString> &messages) {
+            emit busyChanged(false);
+            InteractiveRebaseDialog dialog(selected, messages, this);
+            if (dialog.exec() != QDialog::Accepted)
+                return;
+            beginInteractiveRebase(dialog.todoList(), dialog.baseCommit());
+        },
+        [this](const QString &error) {
+            emit busyChanged(false);
+            emit statusMessage(error, true);
+        });
+}
+
+void HistoryWidget::beginInteractiveRebase(const Rebase::TodoList &todo, const QString &baseOid) {
+    const HeadState head = m_repos->headState();
+    const QString branch = head.branch.isEmpty() ? tr("(detached HEAD)") : head.branch;
+
+    QMessageBox confirm(this);
+    confirm.setWindowTitle(tr("Confirm interactive rebase"));
+    confirm.setIcon(QMessageBox::Question);
+    confirm.setText(tr("Rebase %1 commit(s) onto %2?")
+                        .arg(todo.size())
+                        .arg(baseOid.left(7)));
+    confirm.setInformativeText(tr("This rewrites the history of %1.\n"
+                                 "Dropped commits will be removed; squash/fixup commits "
+                                 "will be combined.").arg(branch));
+    QStringList preview;
+    for (const Rebase::TodoEntry &entry : todo)
+        preview << tr("  %1 %2  %3")
+                       .arg(QString(Rebase::actionToString(entry.action).toUpper()))
+                       .arg(entry.shortOid)
+                       .arg(entry.message);
+    confirm.setDetailedText(preview.join("\n"));
+    confirm.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes)
+        return;
+
+    emit busyChanged(true);
+    runBackgroundVoid(
+        this,
+        [this, baseOid, todo] { m_git->rebaseInteractive(baseOid, todo); },
+        [this, baseOid, todo] {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            showRebaseResult(baseOid, todo.size());
+        },
+        [this, baseOid, count = todo.size()](const QString &error) {
+            offerConflictRecovery(error, [this, baseOid, count] {
+                showRebaseResult(baseOid, count);
+            });
+        });
+}
+
+void HistoryWidget::showRebaseResult(const QString &baseOid, int count) {
+    QMessageBox box(this);
+    box.setWindowTitle(tr("Rebase complete"));
+    box.setIcon(QMessageBox::Information);
+    box.setText(tr("Rebased %1 commit(s) onto %2.").arg(count).arg(baseOid.left(7)));
+    box.setInformativeText(tr("History has been rewritten. Review the result, then push "
+                             "to publish it."));
+    QPushButton *pushButton = box.addButton(tr("Push"), QMessageBox::AcceptRole);
+    box.addButton(tr("Close"), QMessageBox::RejectRole);
+    box.exec();
+    if (box.clickedButton() != pushButton)
+        return;
+    pushAfterRebase();
+}
+
+void HistoryWidget::pushAfterRebase() {
+    const bool hasUpstream = m_git->currentBranchHasUpstream();
+    if (!hasUpstream) {
+        if (QMessageBox::question(this, tr("Set Upstream?"),
+                                  tr("This branch has no upstream. Create a new remote branch?"))
+            != QMessageBox::Yes)
+            return;
+    }
+    emit busyChanged(true);
+    runBackgroundVoid(
+        this,
+        [this, hasUpstream] { m_git->push(!hasUpstream); },
+        [this] {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            emit statusMessage(tr("Rebased and pushed."), false);
+        },
+        [this](const QString &error) {
+            emit busyChanged(false);
+            emit statusMessage(error, true);
+        });
+}
+
+void HistoryWidget::offerConflictRecovery(const QString &error,
+                                          std::function<void()> onCompleted) {
+    // A history operation failed. If git is mid-operation (merge/cherry-pick/
+    // rebase) the failure is a conflict stop: surface the conflicted files in
+    // the existing ConflictDialog and chain the operation's continue step on
+    // resolution, looping until the operation completes or the user stops.
+    // Anything else is reported as a plain error.
+    emit busyChanged(true);
+    runBackground<ConflictProbe>(
+        this,
+        [this] {
+            ConflictProbe probe;
+            probe.state = m_git->operationState();
+            if (probe.state.active())
+                probe.files = m_git->conflictedFiles();
+            return probe;
+        },
+        [this, error, onCompleted](const ConflictProbe &probe) {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            if (!probe.state.active()) {
+                // Not a conflict stop (invalid todo, bad ref, ...).
+                emit statusMessage(withConflictHint(error), true);
+                return;
+            }
+            if (probe.files.isEmpty()) {
+                // Paused with nothing to resolve (e.g. an emptied commit):
+                // the Changes banner offers Continue/Skip/Abort.
+                emit statusMessage(
+                    tr("%1 is paused with no conflicted files — use Continue, "
+                       "Skip or Abort in Changes.")
+                        .arg(probe.state.actionName()),
+                    true);
+                return;
+            }
+            emit statusMessage(withConflictHint(error), true);
+            ConflictDialog dlg(m_git, probe.files, this);
+            connect(&dlg, &ConflictDialog::resolved, this,
+                    [this, onCompleted] { continueRecoveredOperation(onCompleted); });
+            dlg.exec();
+            if (dlg.result() == QDialog::Rejected)
+                emit statusMessage(
+                    tr("%1 is paused — resolve the remaining files in Changes, "
+                       "or Continue, Skip or Abort.")
+                        .arg(probe.state.actionName()),
+                    false);
+        },
+        [this, error](const QString &err) {
+            emit busyChanged(false);
+            emit statusMessage(err.isEmpty() ? error : err, true);
+        });
+}
+
+void HistoryWidget::continueRecoveredOperation(std::function<void()> onCompleted) {
+    // The user resolved every conflicted file in the ConflictDialog: resume
+    // the paused operation. A further conflict stop re-enters the recovery
+    // flow; once git has no operation left, report completion.
+    emit busyChanged(true);
+    runBackground<ContinueProbe>(
+        this,
+        [this] {
+            ContinueProbe probe;
+            const OperationState op = m_git->operationState();
+            if (op.merging)
+                m_git->mergeContinue();
+            else if (op.cherryPicking)
+                m_git->cherryPickContinue();
+            else if (op.rebasing)
+                m_git->rebaseContinue();
+            probe.state = m_git->operationState();
+            return probe;
+        },
+        [this, onCompleted](const ContinueProbe &probe) {
+            emit busyChanged(false);
+            refresh();
+            emit branchesChanged();
+            if (!probe.state.active()) {
+                onCompleted();
+                return;
+            }
+            emit statusMessage(
+                tr("%1 is paused with no conflicted files — use Continue, "
+                   "Skip or Abort in Changes.")
+                    .arg(probe.state.actionName()),
+                true);
+        },
+        [this, onCompleted](const QString &err) {
+            // The continue step stopped again (most likely the next conflicted
+            // todo entry): re-probe and reopen the dialog if needed.
+            offerConflictRecovery(err, onCompleted);
         });
 }

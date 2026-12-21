@@ -75,7 +75,11 @@ void FileListDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
 
     // Card background
     const QRect card = r.adjusted(2, 2, -2, -2);
-    if (option.state & QStyle::State_Selected) {
+    const bool conflict = index.data(ConflictRole).toBool();
+    if (conflict) {
+        painter->setPen(ThemeColors::conflictBorder(pal));
+        painter->setBrush(ThemeColors::conflictBg(pal));
+    } else if (option.state & QStyle::State_Selected) {
         painter->setPen(ThemeColors::selectedBorder(pal));
         painter->setBrush(ThemeColors::selectedBg(pal));
     } else if (option.state & QStyle::State_MouseOver) {
@@ -97,13 +101,19 @@ void FileListDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
         checkOpt.state |= QStyle::State_Off;
     style->drawControl(QStyle::CE_CheckBox, &checkOpt, painter, option.widget);
 
-    // Basename
-    painter->setPen(pal.color(QPalette::Text));
-    painter->setFont(option.font);
-    const QFontMetrics fm(option.font);
+    // Basename. Conflicted files get a warning glyph and the danger color
+    // so they stand out in the list instead of looking like any edit.
+    painter->setPen(conflict ? ThemeColors::conflictText(pal) : pal.color(QPalette::Text));
+    QFont rowFont = option.font;
+    if (conflict)
+        rowFont.setBold(true);
+    painter->setFont(rowFont);
+    const QFontMetrics fm(rowFont);
     const int textLeft = checkRect(r).right() + 8;
-    const QString name = fm.elidedText(index.data(Qt::DisplayRole).toString(),
-                                       Qt::ElideMiddle, r.right() - textLeft - 6);
+    QString name = index.data(Qt::DisplayRole).toString();
+    if (conflict)
+        name.prepend(QString::fromUtf8("⚠ "));
+    name = fm.elidedText(name, Qt::ElideMiddle, r.right() - textLeft - 6);
     painter->drawText(QRect(textLeft, r.top(), r.right() - textLeft, r.height()),
                       Qt::AlignVCenter, name);
     painter->restore();
