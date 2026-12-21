@@ -9,10 +9,11 @@ jobs:
   build-test:
     name: Build + test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2022, macos-14]
+        os: [ubuntu-22.04, windows-2022, macos-15]
 
     steps:
       - uses: actions/checkout@v4
@@ -61,9 +62,11 @@ jobs:
           -DVERSIONARY_GITLAB_CLIENT_SECRET=dummy
 
       - name: Build
-        run: cmake --build build --config Release -j
+        run: cmake --build build --config Release --parallel 2
 
       - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: ctest --test-dir build --output-on-failure -C Release
 
       - name: Upload test logs on failure
