@@ -64,6 +64,14 @@ QList<CommitInfo> GitService::commitLog(int skip, int limit, const QString &ref,
     return out;
 }
 
+QString GitService::commitFullMessage(const QString &oid) {
+    requireRepo();
+    const GitResult r = m_git.run({"log", "-1", "--format=%B", oid.trimmed()}, m_repo);
+    if (!r.ok())
+        throw GitException(formatGitError(r));
+    return r.stdoutText;
+}
+
 CommitDetails GitService::commitDetails(const QString &oid) {
     requireRepo();
     const QString rev = oid.trimmed();

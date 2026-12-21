@@ -62,4 +62,18 @@ inline QColor diffAddedBg() { return QColor(76, 175, 80, 51); }
 inline QColor diffRemovedBg() { return QColor(244, 67, 54, 51); }
 inline QColor diffSelectedBg() { return QColor(0, 123, 255, 26); }
 
+// Spell-check squiggle under misspelled words in the commit message box.
+inline QColor spellError(const QPalette &pal) {
+    return isDark(pal) ? QColor("#f2555a") : QColor("#c81e1e");
+}
+
+// Unresolved conflict rows/banner: the same danger red as QPushButton.danger.
+inline QColor conflictBorder(const QPalette &) { return QColor("#e05555"); }
+inline QColor conflictBg(const QPalette &pal) {
+    return isDark(pal) ? QColor(224, 85, 85, 46) : QColor(224, 85, 85, 26);
+}
+inline QColor conflictText(const QPalette &pal) {
+    return isDark(pal) ? QColor("#ffb3b3") : QColor("#a52222");
+}
+
 } // namespace ThemeColors

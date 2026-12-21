@@ -7,11 +7,13 @@
 #include "core/SshStore.h"
 #include "git/GitService.h"
 #include "net/ApiClient.h"
+#include "ui/FileListDelegate.h"
 #include "ui/RepoManager.h"
 #include "ui/SourceTreeWidget.h"
+#include "ui/StagingWidget.h"
 
-#include <QDropEvent>
-#include <QMimeData>
+#include <QLabel>
+#include <QListWidget>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThreadPool>
@@ -19,9 +21,8 @@
 #include <QtTest/QtTest>
 
 namespace {
-// Must match SourceTreeWidget.cpp roles/mime (tree item contract).
+// Must match SourceTreeWidget.cpp roles (tree item contract).
 constexpr int kRoleRef = Qt::UserRole + 1;
-const char *kBranchMime = "application/x-versionary-branch";
 
 QTreeWidgetItem *findLeafByRef(QTreeWidget *view, const QString &ref) {
     QList<QTreeWidgetItem *> stack;
@@ -35,6 +36,26 @@ QTreeWidgetItem *findLeafByRef(QTreeWidget *view, const QString &ref) {
             stack << item->child(i);
     }
     return nullptr;
+}
+
+// Drives the branch-merge gesture (press on source, move to target, release)
+// the way a mouse does; the tree tracks it without a platform drag loop.
+void dragBranch(QTreeWidget *view, QTreeWidgetItem *from, QTreeWidgetItem *to) {
+    view->expandAll();
+    view->scrollToItem(from);
+    const QPoint start = view->visualItemRect(from).center();
+    const QPoint end = view->visualItemRect(to).center();
+    const QPoint globalStart = view->viewport()->mapToGlobal(start);
+    const QPoint globalEnd = view->viewport()->mapToGlobal(end);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(start), QPointF(globalStart),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view->viewport(), &press);
+    QMouseEvent move(QEvent::MouseMove, QPointF(end), QPointF(globalEnd), Qt::NoButton,
+                     Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view->viewport(), &move);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(end), QPointF(globalEnd),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view->viewport(), &release);
 }
 } // namespace
 
@@ -136,18 +157,12 @@ private slots:
             QCOMPARE(git.currentBranch(), QString("main"));
         }
 
-        // Merge feature into main via branch drag-and-drop (enter then
-        // drop, mirroring a real drag sequence).
+        // Merge feature into main via the branch drag gesture (press, move,
+        // release), mirroring a real mouse drag.
         QTRY_VERIFY_WITH_TIMEOUT(findLeaf("main"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(findLeaf("feature"), 15000);
         QSignalSpy merged(&tree, &SourceTreeWidget::branchesChanged);
-        auto *mime = new QMimeData();
-        mime->setData(kBranchMime, "feature");
-        const QPoint target = view->visualItemRect(findLeaf("main")).center();
-        QDragEnterEvent enterEv(target, Qt::CopyAction, mime, Qt::LeftButton, {});
-        QApplication::sendEvent(view->viewport(), &enterEv);
-        QDropEvent drop(QPointF(target), Qt::CopyAction, mime, Qt::LeftButton, {});
-        QApplication::sendEvent(view->viewport(), &drop);
-        delete mime;
+        dragBranch(view, findLeaf("feature"), findLeaf("main"));
         QVERIFY(merged.wait(15000));
         QCOMPARE(git.commitLog(0, 10, {}, {}, false).size(), 2);
 
@@ -173,6 +188,102 @@ private slots:
         // re-arm new workers (refresh cascades), and a straggler would
         // dereference the freed widget/GitService (flaky teardown abort).
         // Mirrors MainWindow::~MainWindow.
+        for (int i = 0; i < 20; ++i) {
+            QThreadPool::globalInstance()->waitForDone(10000);
+            QTest::qWait(50);
+            if (QThreadPool::globalInstance()->activeThreadCount() == 0)
+                break;
+        }
+    }
+
+    // A merge that stops on conflicts must still refresh the Changes tab:
+    // the panels used to stay on the pre-merge snapshot, so the conflict
+    // banner and conflicted file rows never appeared.
+    void conflictedMergeSurfacesInStaging() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString repo = tmp.path() + "/repo";
+        QDir().mkpath(repo);
+        GitRunner runner;
+        auto run = [&](const QStringList &args) {
+            const GitResult r = runner.run(args, repo);
+            QVERIFY2(r.ok(), qPrintable(args.join(' ') + ": " + r.stderrText));
+        };
+        run({"init", "-b", "main", "."});
+        run({"config", "user.name", "T"});
+        run({"config", "user.email", "t@t.t"});
+        auto write = [&](const QString &text) {
+            QFile f(repo + "/a.txt");
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write(text.toUtf8());
+        };
+        write("base\n");
+        run({"add", "."});
+        run({"commit", "-m", "base"});
+        run({"checkout", "-qb", "feature"});
+        write("feature\n");
+        run({"add", "."});
+        run({"commit", "-m", "feature"});
+        run({"checkout", "-q", "main"});
+        write("main\n");
+        run({"add", "."});
+        run({"commit", "-m", "main"});
+
+        AuthStore auth(tmp.path() + "/tokens.json");
+        SshStore ssh(tmp.path() + "/ssh.json");
+        ApiClient api;
+        GitService git(&auth, &ssh, &api);
+        git.setRepoPath(repo);
+        RepoManager mgr;
+        mgr.load();
+        mgr.addRepository(repo);
+        QCOMPARE(mgr.selectedPath(), repo);
+
+        SourceTreeWidget tree(&git, &mgr);
+        StagingWidget staging(&git, &mgr);
+        // MainWindow wires worktreeChanged to a full refresh; mirror the
+        // part this test asserts (staging must re-read the conflict state).
+        QObject::connect(&tree, &SourceTreeWidget::worktreeChanged, &staging,
+                         &StagingWidget::refresh);
+        tree.show();
+        staging.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&tree, 15000));
+        tree.refresh();
+        staging.refresh();
+
+        QTreeWidget *view = tree.findChild<QTreeWidget *>();
+        QVERIFY(view);
+        QTRY_VERIFY_WITH_TIMEOUT(findLeafByRef(view, "feature"), 15000);
+        view->expandAll();
+        QTreeWidgetItem *sourceItem = findLeafByRef(view, "feature");
+        QVERIFY(sourceItem);
+        QTreeWidgetItem *targetItem = findLeafByRef(view, "main");
+        QVERIFY(targetItem);
+
+        QSignalSpy refreshed(&tree, &SourceTreeWidget::worktreeChanged);
+        dragBranch(view, sourceItem, targetItem);
+
+        QVERIFY2(refreshed.wait(15000), "failed merge never asked for a refresh");
+        QVERIFY(git.operationState().merging);
+
+        auto *banner = staging.findChild<QWidget *>("ConflictBanner");
+        QVERIFY2(banner, "conflict banner missing");
+        QTRY_VERIFY_WITH_TIMEOUT(banner->isVisible(), 15000);
+        auto *label = staging.findChild<QLabel *>("ConflictLabel");
+        QVERIFY(label);
+        QVERIFY2(label->text().contains("conflict", Qt::CaseInsensitive),
+                 qPrintable(label->text()));
+
+        bool marked = false;
+        for (QListWidget *list : staging.findChildren<QListWidget *>()) {
+            for (int i = 0; i < list->count(); ++i) {
+                QListWidgetItem *item = list->item(i);
+                if (item->data(Qt::UserRole).toString() == "a.txt")
+                    marked = item->data(FileListDelegate::ConflictRole).toBool();
+            }
+        }
+        QVERIFY2(marked, "conflicted file row was not flagged");
+
         for (int i = 0; i < 20; ++i) {
             QThreadPool::globalInstance()->waitForDone(10000);
             QTest::qWait(50);
