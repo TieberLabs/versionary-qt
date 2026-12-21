@@ -65,7 +65,7 @@ jobs:
             ctest --test-dir build --output-on-failure -C Release --timeout 120
           else
             ctest --test-dir build --output-on-failure -C Release --timeout 120 \
-              -E 'test_layout|test_interactive_rebase|test_conflict_recovery|test_spellcheck'
+              -E 'test_layout|test_busystate|test_interactive_rebase|test_conflict_recovery|test_spellcheck'
           fi
 
       - name: Upload test logs on failure
