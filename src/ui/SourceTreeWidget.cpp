@@ -646,7 +646,7 @@ void SourceTreeWidget::onContextMenu(const QPoint &pos) {
         menu.addAction("Create pull request", [&] { createPr(ref); });
         menu.addAction("Compare…", [&] { showCompareDialog(ref); });
         menu.addSeparator();
-        menu.addAction("New Branch…", [&] { emit addBranchRequested(); });
+        menu.addAction("New Branch…", [&] { emit addBranchRequested(ref); });
         if (!current.isEmpty() && current != ref)
             menu.addAction("Merge into current (" + current + ")",
                            [&] { mergeBranches(ref, current); });

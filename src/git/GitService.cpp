@@ -312,11 +312,13 @@ bool GitService::currentBranchHasUpstream() {
     return r.ok();
 }
 
-void GitService::addBranch(const QString &name, bool checkout) {
-    if (checkout)
-        runOrThrow({"checkout", "-b", name});
-    else
-        runOrThrow({"branch", name});
+void GitService::addBranch(const QString &name, bool checkout, const QString &baseRef) {
+    QStringList args = checkout ? QStringList({"checkout", "-b", name})
+                                : QStringList({"branch", name});
+    const QString base = baseRef.trimmed();
+    if (!base.isEmpty())
+        args << base; // start point: branch, tag, remote ref or OID
+    runOrThrow(args);
 }
 
 void GitService::renameBranch(const QString &oldName, const QString &newName, bool renameRemote) {
