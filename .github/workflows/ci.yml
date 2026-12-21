@@ -25,11 +25,34 @@ jobs:
 
       - name: Install Linux build deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+        run: >
+          sudo apt-get update && sudo apt-get install -y ninja-build libgl1-mesa-dev
+          libxkbcommon-x11-0 libxcb-cursor0 libhunspell-dev hunspell-en-us
 
-      - name: Configure
+      - name: Install macOS build deps
+        if: runner.os == 'macOS'
+        run: brew install hunspell
+
+      - name: Install Windows build deps (Hunspell via vcpkg)
+        if: runner.os == 'Windows'
+        run: vcpkg install hunspell:x64-windows
+
+      - name: Configure (Unix)
+        if: runner.os != 'Windows'
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DVERSIONARY_GITHUB_CLIENT_ID=dummy
+          -DVERSIONARY_GITHUB_CLIENT_SECRET=dummy
+          -DVERSIONARY_BITBUCKET_CLIENT_ID=dummy
+          -DVERSIONARY_BITBUCKET_CLIENT_SECRET=dummy
+          -DVERSIONARY_GITLAB_CLIENT_ID=dummy
+          -DVERSIONARY_GITLAB_CLIENT_SECRET=dummy
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH=C:/vcpkg/installed/x64-windows
           -DVERSIONARY_GITHUB_CLIENT_ID=dummy
           -DVERSIONARY_GITHUB_CLIENT_SECRET=dummy
           -DVERSIONARY_BITBUCKET_CLIENT_ID=dummy
