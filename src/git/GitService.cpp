@@ -94,6 +94,9 @@ GitResult GitService::runWithInput(const QStringList &args, const QByteArray &in
 std::pair<QString, QString> GitService::credentialsFor(const QString &host) {
     if (!m_auth || !m_api)
         return {"x-access-token", {}};
+    // Linked accounts only, ordered by display label: the first one wins for
+    // plain fetch/push/clone (no per-repo account picker yet). Unlinked
+    // placeholders never appear here.
     const QStringList accounts = m_auth->accountsForHost(host);
     if (accounts.isEmpty())
         return {"x-access-token", {}};
@@ -107,6 +110,8 @@ std::pair<QString, QString> GitService::credentialsFor(const QString &host) {
         if (host == "gitlab.com")
             return {"oauth2", m_api->ensureGitlabToken(rec.token)};
         if (host == "bitbucket.org") {
+            // saveOAuth preserves the profile label, so a token refresh can't
+            // wipe the user's chosen name.
             auto onRefresh = [&](const ApiClient::BitbucketTokens &t) {
                 m_auth->saveOAuth(host, "bitbucket", account, t.accessToken,
                                   t.refreshToken, t.expiresAt);

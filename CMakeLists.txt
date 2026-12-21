@@ -115,6 +115,8 @@ add_library(versionary_core STATIC
     src/ui/BlameDialog.h
     src/ui/FileHistoryDialog.cpp
     src/ui/FileHistoryDialog.h
+    src/ui/AddAccountDialog.cpp
+    src/ui/AddAccountDialog.h
     src/ui/SettingsDialog.cpp
     src/ui/SettingsDialog.h
     src/ui/OnboardingDialog.cpp

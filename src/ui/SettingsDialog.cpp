@@ -5,6 +5,7 @@
 #include "core/SshStore.h"
 #include "net/ApiClient.h"
 #include "net/OAuthClient.h"
+#include "ui/AddAccountDialog.h"
 #include "ui/ErrorDialog.h"
 #include "ui/ThemeManager.h"
 
@@ -23,25 +24,13 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-namespace {
-struct ProviderDef {
-    QString key;
-    QString host;
-    QString label;
-};
+#include <QFont>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QPointer>
+#include <QScrollArea>
 
-QList<ProviderDef> enabledProviders() {
-    QList<ProviderDef> out;
-    if (!AppConfig::githubClientId().isEmpty() && !AppConfig::githubClientSecret().isEmpty())
-        out << ProviderDef{"github", "github.com", "GitHub"};
-    if (!AppConfig::bitbucketClientId().isEmpty()
-        && !AppConfig::bitbucketClientSecret().isEmpty())
-        out << ProviderDef{"bitbucket", "bitbucket.org", "Bitbucket"};
-    if (!AppConfig::gitlabClientId().isEmpty() && !AppConfig::gitlabClientSecret().isEmpty())
-        out << ProviderDef{"gitlab", "gitlab.com", "GitLab"};
-    return out;
-}
-} // namespace
+#include <stdexcept>
 
 SettingsDialog::SettingsDialog(AuthStore *auth, ApiClient *api, IdentityStore *identity,
                                OAuthClient *oauth, SshStore *ssh, ThemeManager *themes,
@@ -71,7 +60,7 @@ SettingsDialog::SettingsDialog(AuthStore *auth, ApiClient *api, IdentityStore *i
     auto *close = new QDialogButtonBox(QDialogButtonBox::Close, this);
     connect(close, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(close);
-    refreshStatuses();
+    syncSshFields();
 }
 
 void SettingsDialog::setupIdentityTab(QWidget *tab) {
@@ -132,99 +121,351 @@ void SettingsDialog::saveIdentity() {
 
 void SettingsDialog::setupAccountsTab(QWidget *tab) {
     auto *layout = new QVBoxLayout(tab);
-    for (const ProviderDef &p : enabledProviders()) {
-        auto *row = new QHBoxLayout();
-        auto *label = new QLabel(p.label, tab);
-        label->setMinimumWidth(90);
-        auto *status = new QLabel("…", tab);
-        status->setProperty("class", "muted");
-        auto *action = new QPushButton("Connect", tab);
-        connect(action, &QPushButton::clicked, this, [&, key = p.key] {
-            if (m_providerRows.value(key).action->text() == "Connect")
-                connectProvider(key);
-            else
-                disconnectProvider(key);
-        });
-        row->addWidget(label);
-        row->addWidget(status, 1);
-        row->addWidget(action);
-        layout->addLayout(row);
-        m_providerRows.insert(p.key, {status, action, p.host, p.label, {}});
-    }
-    if (m_providerRows.isEmpty()) {
-        auto *hint = new QLabel("No OAuth providers configured (missing client IDs in .env).",
-                                tab);
-        hint->setWordWrap(true);
-        layout->addWidget(hint);
-    }
-    layout->addStretch();
+
+    auto *header = new QHBoxLayout();
+    auto *title = new QLabel("Accounts", tab);
+    QFont titleFont = title->font();
+    titleFont.setBold(true);
+    title->setFont(titleFont);
+    header->addWidget(title);
+    header->addStretch();
+    m_addAccountButton = new QPushButton("Add account", tab);
+    connect(m_addAccountButton, &QPushButton::clicked, this, &SettingsDialog::addAccount);
+    header->addWidget(m_addAccountButton);
+    layout->addLayout(header);
+
+    auto *hint = new QLabel(
+        "Each profile links its own browser session. HTTPS git operations use the first "
+        "connected account for a host; rename or remove profiles here.",
+        tab);
+    hint->setProperty("class", "muted");
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto *scroll = new QScrollArea(tab);
+    scroll->setWidgetResizable(true);
+    m_accountsContainer = new QWidget(scroll);
+    m_accountsLayout = new QVBoxLayout(m_accountsContainer);
+    m_accountsLayout->setContentsMargins(0, 0, 0, 0);
+    m_accountsLayout->setSpacing(4);
+    scroll->setWidget(m_accountsContainer);
+    layout->addWidget(scroll, 1);
+
+    rebuildAccounts();
 }
 
-void SettingsDialog::connectProvider(const QString &provider) {
-    ProviderRow &row = m_providerRows[provider];
-    row.action->setEnabled(false);
-    row.status->setText("Waiting for browser…");
-    try {
-        if (provider == "github") {
-            const auto t = m_oauth->oauthGithub(AppConfig::githubClientId(),
-                                                AppConfig::githubClientSecret());
-            m_auth->saveOAuth("github.com", "github", "git", t.accessToken);
-        } else if (provider == "bitbucket") {
-            const auto t = m_oauth->oauthBitbucket(AppConfig::bitbucketClientId(),
-                                                   AppConfig::bitbucketClientSecret());
-            m_auth->saveOAuth("bitbucket.org", "bitbucket", "default", t.accessToken,
-                              t.refreshToken, t.expiresAt);
-        } else if (provider == "gitlab") {
-            const auto t = m_oauth->oauthGitlab(AppConfig::gitlabClientId(),
-                                                AppConfig::gitlabClientSecret());
-            m_auth->saveOAuth("gitlab.com", "gitlab", "git", t.accessToken);
+void SettingsDialog::rebuildAccounts() {
+    if (!m_accountsLayout)
+        return;
+    while (m_accountsLayout->count() > 0) {
+        QLayoutItem *item = m_accountsLayout->takeAt(0);
+        if (QWidget *widget = item->widget()) {
+            widget->hide();
+            delete widget;
+        } else {
+            delete item;
         }
-    } catch (const std::exception &e) {
-        ErrorDialog::showWarning(this, "Connect failed",
-                                 QString::fromStdString(e.what()).trimmed());
     }
-    row.action->setEnabled(true);
-    refreshStatuses();
+    m_rows.clear();
+
+    if (!m_auth) {
+        auto *noAuth = new QLabel("No auth store configured.", m_accountsContainer);
+        noAuth->setProperty("class", "muted");
+        m_accountsLayout->addWidget(noAuth);
+        return;
+    }
+
+    const QList<AuthStore::AccountInfo> infos = m_auth->listAccountInfos();
+    if (infos.isEmpty()) {
+        auto *empty = new QLabel(
+            "No accounts yet. Click “Add account” to link a GitHub, Bitbucket or GitLab "
+            "account.",
+            m_accountsContainer);
+        empty->setWordWrap(true);
+        empty->setProperty("class", "muted");
+        m_accountsLayout->addWidget(empty);
+        return;
+    }
+
+    for (const AuthStore::AccountInfo &info : infos) {
+        auto *row = new QWidget(m_accountsContainer);
+        auto *rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(8, 6, 8, 6);
+        // Custom properties (never reserved QWidget names) let the add flow
+        // re-locate this row's widgets after rebuilding the list.
+        row->setProperty("accountHost", info.host);
+        row->setProperty("accountId", info.account);
+        row->setProperty("accountProvider", info.provider);
+
+        auto *name = new QLabel(info.label, row);
+        QFont nameFont = name->font();
+        nameFont.setBold(true);
+        name->setFont(nameFont);
+        name->setToolTip(QString("Internal account id: %1").arg(info.account));
+
+        auto *provider = new QLabel(AuthStore::providerLabel(info.provider), row);
+        provider->setProperty("class", "muted");
+
+        auto *status = new QLabel(row);
+        status->setObjectName("accountStatus");
+        status->setProperty("class", "muted");
+        status->setWordWrap(true);
+
+        auto *connectButton = new QPushButton(info.linked ? "Disconnect" : "Connect", row);
+        connectButton->setObjectName("connectButton");
+        auto *renameButton = new QPushButton("Rename", row);
+        renameButton->setObjectName("renameButton");
+        auto *removeButton = new QPushButton("Remove", row);
+        removeButton->setObjectName("removeButton");
+
+        rowLayout->addWidget(name);
+        rowLayout->addWidget(provider);
+        rowLayout->addWidget(status, 1);
+        rowLayout->addWidget(connectButton);
+        rowLayout->addWidget(renameButton);
+        rowLayout->addWidget(removeButton);
+
+        AccountRow rowData;
+        rowData.widget = row;
+        rowData.status = status;
+        rowData.connectButton = connectButton;
+        rowData.info = info;
+
+        // Capture by value: these lambdas outlive the loop iteration.
+        connect(connectButton, &QPushButton::clicked, this,
+                [this, host = info.host, accountId = info.account, linked = info.linked] {
+                    if (linked)
+                        disconnectAccount(host, accountId);
+                    else
+                        connectAccount(host, accountId);
+                });
+        connect(renameButton, &QPushButton::clicked, this,
+                [this, host = info.host, accountId = info.account] {
+                    renameAccount(host, accountId);
+                });
+        connect(removeButton, &QPushButton::clicked, this,
+                [this, host = info.host, accountId = info.account] {
+                    removeAccount(host, accountId);
+                });
+
+        renderRow(rowData);
+        m_rows.append(rowData);
+        m_accountsLayout->addWidget(row);
+    }
 }
 
-void SettingsDialog::disconnectProvider(const QString &provider) {
-    m_auth->deleteAllForHost(m_providerRows.value(provider).host);
-    refreshStatuses();
+void SettingsDialog::syncSshFields() {
+    if (!m_globalKey || !m_repoKey || !m_agentLabel)
+        return;
+    const SshSettings settings = m_ssh->settingsFor(m_repoPath);
+    m_globalKey->setText(settings.globalKeyPath);
+    m_repoKey->setText(settings.repoKeyPath);
+    m_agentLabel->setText(settings.hasSshAgent ? "ssh-agent detected ✓"
+                                              : "no ssh-agent detected");
+}
+
+SettingsDialog::AccountRow *SettingsDialog::findRow(const QString &host,
+                                                    const QString &accountId) {
+    for (AccountRow &row : m_rows)
+        if (row.info.host == host && row.info.account == accountId)
+            return &row;
+    return nullptr;
+}
+
+QWidget *SettingsDialog::rowWidgetFor(const QString &host, const QString &accountId) const {
+    if (!m_accountsContainer)
+        return nullptr;
+    const auto children = m_accountsContainer->findChildren<QWidget *>();
+    for (QWidget *child : children) {
+        if (child->property("accountHost").toString() == host
+            && child->property("accountId").toString() == accountId
+            && child->property("accountProvider").isValid())
+            return child;
+    }
+    return nullptr;
+}
+
+bool SettingsDialog::providerAvailable(const QString &provider) const {
+    return m_auth && m_auth->providerCredentialsConfigured(provider);
+}
+
+QString SettingsDialog::statusText(const AuthStore::AccountInfo &info) const {
+    if (!m_auth)
+        return "Not linked";
+    const AuthStore::TokenRecord rec = m_auth->loadToken(info.host, info.account);
+    if (rec.token.isEmpty())
+        return "Not linked";
+    if (!m_api)
+        return "Connected ✓";
+
+    ApiClient::Validation v;
+    if (info.host == "github.com")
+        v = m_api->validateGithub(rec.token);
+    else if (info.host == "bitbucket.org")
+        v = m_api->validateBitbucket(rec.token);
+    else if (info.host == "gitlab.com")
+        v = m_api->validateGitlab(rec.token);
+    else
+        return "Unsupported host: " + info.host;
+
+    switch (v.status) {
+    case ApiClient::Status::Valid:
+        return "Connected ✓";
+    case ApiClient::Status::Invalid:
+        return "Token invalid — please reconnect";
+    case ApiClient::Status::Missing:
+        return "Not linked";
+    case ApiClient::Status::Error:
+        return v.error.isEmpty() ? "Connection problem — retry" : v.error;
+    }
+    return "Not linked";
+}
+
+void SettingsDialog::renderRow(AccountRow &row) {
+    row.status->setText(statusText(row.info));
+    row.connectButton->setText(row.info.linked ? "Disconnect" : "Connect");
+    if (row.info.linked || providerAvailable(row.info.provider)) {
+        row.connectButton->setEnabled(true);
+        row.connectButton->setToolTip(QString());
+    } else {
+        row.connectButton->setEnabled(false);
+        row.connectButton->setToolTip(
+            "OAuth credentials for " + AuthStore::providerLabel(row.info.provider)
+            + " are not configured (missing client ID/secret in .env), so this account "
+            "cannot be linked yet. Renaming and removing it still work.");
+    }
 }
 
 void SettingsDialog::refreshStatuses() {
-    for (auto it = m_providerRows.begin(); it != m_providerRows.end(); ++it) {
-        const QString provider = it.key();
-        ProviderRow &row = it.value();
-        const QString account = provider == "bitbucket" ? "default" : "git";
-        const AuthStore::TokenRecord rec = m_auth->loadToken(row.host, account);
-        if (rec.token.isEmpty()) {
-            row.status->setText("Not connected");
-            row.action->setText("Connect");
-            continue;
-        }
-        ApiClient::Validation v{ApiClient::Status::Error, {}};
-        if (row.host == "github.com")
-            v = m_api->validateGithub(rec.token);
-        else if (row.host == "bitbucket.org")
-            v = m_api->validateBitbucket(rec.token);
-        else if (row.host == "gitlab.com")
-            v = m_api->validateGitlab(rec.token);
-        if (v.status == ApiClient::Status::Valid || v.status == ApiClient::Status::Error) {
-            row.status->setText("Connected ✓");
-        } else if (v.status == ApiClient::Status::Invalid) {
-            row.status->setText("Token invalid — please reconnect");
-        } else {
-            row.status->setText(v.error);
-        }
-        row.action->setText("Disconnect");
+    syncSshFields();
+    for (AccountRow &row : m_rows)
+        renderRow(row);
+}
+
+void SettingsDialog::addAccount() {
+    const QList<AuthStore::ProviderInfo> providers = AuthStore::enabledProviders();
+    if (providers.isEmpty()) {
+        ErrorDialog::showWarning(
+            this, "No OAuth providers",
+            "Configure a client ID and secret for GitHub, Bitbucket or GitLab in your .env "
+            "file, then restart the app.");
+        return;
     }
-    if (m_globalKey) {
-        const SshSettings s = m_ssh->settingsFor(m_repoPath);
-        m_globalKey->setText(s.globalKeyPath);
-        m_repoKey->setText(s.repoKeyPath);
-        m_agentLabel->setText(s.hasSshAgent ? "ssh-agent detected ✓" : "no ssh-agent detected");
+
+    AddAccountDialog dialog(providers, this);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    const QString host = dialog.host();
+    const QString provider = dialog.providerKey();
+    QString error;
+    const QString accountId = m_auth->createAccount(host, provider, dialog.name(), &error);
+    if (accountId.isEmpty()) {
+        ErrorDialog::showWarning(this, "Could not add account",
+                                 error.isEmpty() ? "Invalid account name." : error);
+        return;
     }
+
+    rebuildAccounts();
+    // Start linking the new profile immediately. If the browser flow is
+    // cancelled the named, unlinked profile stays and can be retried later.
+    connectAccount(host, accountId);
+}
+
+void SettingsDialog::connectAccount(const QString &host, const QString &accountId) {
+    QWidget *row = rowWidgetFor(host, accountId);
+    if (!row)
+        return;
+    const QString provider = row->property("accountProvider").toString();
+    auto *status = row->findChild<QLabel *>("accountStatus");
+    auto *button = row->findChild<QPushButton *>("connectButton");
+    if (!status || !button)
+        return;
+
+    // The browser flow blocks the event loop; guard the widgets so a dialog
+    // closed mid-flow can never be touched afterwards.
+    QPointer<QLabel> statusGuard(status);
+    QPointer<QPushButton> buttonGuard(button);
+    const QString providerHost = host;
+    const QString providerKey = provider;
+    const QString profileId = accountId;
+
+    status->setText("Waiting for browser…");
+    button->setEnabled(false);
+
+    try {
+        OAuthClient::TokenResult tokens;
+        if (providerKey == "github")
+            tokens = m_oauth->oauthGithub(AppConfig::githubClientId(),
+                                          AppConfig::githubClientSecret());
+        else if (providerKey == "bitbucket")
+            tokens = m_oauth->oauthBitbucket(AppConfig::bitbucketClientId(),
+                                             AppConfig::bitbucketClientSecret());
+        else if (providerKey == "gitlab")
+            tokens = m_oauth->oauthGitlab(AppConfig::gitlabClientId(),
+                                          AppConfig::gitlabClientSecret());
+        else
+            throw std::runtime_error(("Unknown provider: " + providerKey).toStdString());
+
+        if (!statusGuard || !buttonGuard)
+            return; // dialog closed while the browser flow was running
+
+        m_auth->saveOAuth(providerHost, providerKey, profileId, tokens.accessToken,
+                          tokens.refreshToken, tokens.expiresAt);
+    } catch (const std::exception &e) {
+        if (statusGuard && buttonGuard) {
+            statusGuard->setText("Not linked");
+            buttonGuard->setEnabled(true);
+            ErrorDialog::showWarning(this, "Connect failed",
+                                     QString::fromStdString(e.what()).trimmed());
+        }
+        return;
+    }
+
+    if (statusGuard && buttonGuard) {
+        statusGuard->setText("Connected ✓");
+        buttonGuard->setText("Disconnect");
+        buttonGuard->setEnabled(true);
+    }
+    rebuildAccounts();
+}
+
+void SettingsDialog::disconnectAccount(const QString &host, const QString &accountId) {
+    if (!m_auth->unlinkAccount(host, accountId))
+        return;
+    rebuildAccounts();
+}
+
+void SettingsDialog::renameAccount(const QString &host, const QString &accountId) {
+    AccountRow *row = findRow(host, accountId);
+    if (!row)
+        return;
+    bool accepted = false;
+    const QString name = QInputDialog::getText(this, "Rename account", "Name",
+                                              QLineEdit::Normal, row->info.label, &accepted);
+    if (!accepted)
+        return;
+    QString error;
+    if (!m_auth->renameAccount(host, accountId, name, &error)) {
+        ErrorDialog::showWarning(this, "Rename failed",
+                                 error.isEmpty() ? "Invalid account name." : error);
+        return;
+    }
+    rebuildAccounts();
+}
+
+void SettingsDialog::removeAccount(const QString &host, const QString &accountId) {
+    AccountRow *row = findRow(host, accountId);
+    if (!row)
+        return;
+    const auto answer = QMessageBox::question(
+        this, "Remove account",
+        "Remove \"" + row->info.label + "\" and its stored token?\n\nThis cannot be undone.",
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes)
+        return;
+    m_auth->deleteAccount(host, accountId);
+    rebuildAccounts();
 }
 
 void SettingsDialog::setupSshTab(QWidget *tab) {
