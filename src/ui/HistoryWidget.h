@@ -1,9 +1,12 @@
 #pragma once
 
 #include "models/GitTypes.h"
+#include "git/RebaseSequence.h"
 
 #include <QList>
 #include <QWidget>
+
+#include <functional>
 
 class CommitLogModel;
 class DiffViewer;
@@ -44,11 +47,23 @@ private slots:
     void cherryPickSelected();
     void revertSelected();
     void rebaseOntoSelected();
+    void interactiveRebaseSelected();
     void jumpToHead();
     void showContextMenu(const QPoint &pos);
 
 private:
     void updateEmptyLabel();
+    QList<CommitInfo> selectedCommitsOldestFirst() const;
+    void beginInteractiveRebase(const Rebase::TodoList &todo, const QString &baseOid);
+    void showRebaseResult(const QString &baseOid, int count);
+    void pushAfterRebase();
+
+    // Conflict recovery: a failed history operation that left git
+    // mid-operation (merge/cherry-pick/rebase) is surfaced through the
+    // existing ConflictDialog; onCompleted runs once the operation finally
+    // completes. Further conflict stops re-enter the same flow.
+    void offerConflictRecovery(const QString &error, std::function<void()> onCompleted);
+    void continueRecoveredOperation(std::function<void()> onCompleted);
 
 private:
     void loadDetails(const QString &oid);

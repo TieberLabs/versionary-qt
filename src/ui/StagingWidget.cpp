@@ -7,6 +7,7 @@
 #include "FileHistoryDialog.h"
 #include "FileListDelegate.h"
 #include "RepoManager.h"
+#include "SpellCheckLineEdit.h"
 #include "git/DiffPatch.h"
 #include "git/GitService.h"
 
@@ -31,6 +32,7 @@
 #include <QShortcut>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QVBoxLayout>
 #include <utility>
 #include "SideBySideViewer.h"
@@ -42,19 +44,21 @@ StagingWidget::StagingWidget(GitService *git, RepoManager *repos, QWidget *paren
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(8, 8, 8, 8);
     m_conflictBar = new QWidget(this);
+    m_conflictBar->setObjectName("ConflictBanner");
+    m_conflictBar->setAttribute(Qt::WA_StyledBackground, true);
     m_conflictBar->setVisible(false);
     auto *barLayout = new QHBoxLayout(m_conflictBar);
     barLayout->setContentsMargins(8, 6, 8, 6);
     m_conflictLabel = new QLabel(m_conflictBar);
+    m_conflictLabel->setObjectName("ConflictLabel");
     m_conflictLabel->setWordWrap(true);
-    auto *resolveBtn = new QPushButton("Resolve…", m_conflictBar);
+    m_resolveBtn = new QPushButton("Resolve…", m_conflictBar);
     m_continueBtn = new QPushButton("Continue", m_conflictBar);
-    m_continueBtn->setProperty("class", "primary");
     m_skipBtn = new QPushButton("Skip", m_conflictBar);
     auto *abortBtn = new QPushButton("Abort", m_conflictBar);
     abortBtn->setProperty("class", "danger");
     barLayout->addWidget(m_conflictLabel, 1);
-    barLayout->addWidget(resolveBtn);
+    barLayout->addWidget(m_resolveBtn);
     barLayout->addWidget(m_continueBtn);
     barLayout->addWidget(m_skipBtn);
     barLayout->addWidget(abortBtn);
@@ -163,8 +167,13 @@ StagingWidget::StagingWidget(GitService *git, RepoManager *repos, QWidget *paren
     m_message = new QComboBox(right);
     m_message->setEditable(true);
     m_message->setInsertPolicy(QComboBox::NoInsert);
+    m_message->setLineEdit(new SpellCheckLineEdit(m_message));
+    // QComboBox::setLineEdit forces NoContextMenu; restore it so right-click
+    // reaches the spelling suggestions.
+    m_message->lineEdit()->setContextMenuPolicy(Qt::DefaultContextMenu);
     m_message->lineEdit()->setPlaceholderText("Commit message (Ctrl+Enter to commit)");
-    m_message->setToolTip("Previous messages are kept in a drop-down history");
+    m_message->setToolTip(
+        "Previous messages are kept in a drop-down history; right-click to fix spelling");
     loadMessageHistory();
     m_amendBox = new QCheckBox("Amend", right);
     m_amendBox->setToolTip("Amend the last commit instead of creating a new one");
@@ -251,7 +260,7 @@ StagingWidget::StagingWidget(GitService *git, RepoManager *repos, QWidget *paren
     connect(commitShortcutPad, &QShortcut::activated, this, &StagingWidget::doCommit);
     commitBtn->setToolTip("Commit (Ctrl+Enter)");
     connect(undoBtn, &QPushButton::clicked, this, &StagingWidget::doUndo);
-    connect(resolveBtn, &QPushButton::clicked, this, &StagingWidget::openConflictDialog);
+    connect(m_resolveBtn, &QPushButton::clicked, this, &StagingWidget::openConflictDialog);
     connect(m_continueBtn, &QPushButton::clicked, this, &StagingWidget::continueOperation);
     connect(m_skipBtn, &QPushButton::clicked, this, &StagingWidget::skipOperation);
     connect(abortBtn, &QPushButton::clicked, this, &StagingWidget::abortOperation);
@@ -341,12 +350,14 @@ void StagingWidget::addToMessageHistory(const QString &message) {
     m_message->addItems(history);
 }
 
-void StagingWidget::fillList(QListWidget *list, const QStringList &files) {
+void StagingWidget::fillList(QListWidget *list, const QStringList &files,
+                             const QSet<QString> &conflicts) {
     list->clear();
     QStringList sorted = files;
     sorted.sort(Qt::CaseInsensitive);
     QString lastDir;
     for (const QString &f : sorted) {
+        const bool conflicted = conflicts.contains(f);
         if (f.endsWith('/')) {
             // Untracked directory collapsed by `git status` to "dir/": a
             // single checkable folder row (staging it adds the whole
@@ -368,7 +379,8 @@ void StagingWidget::fillList(QListWidget *list, const QStringList &files) {
         }
         auto *item = new QListWidgetItem((slash >= 0 ? f.mid(slash + 1) : f), list);
         item->setData(Qt::UserRole, f);
-        item->setToolTip(f);
+        item->setToolTip(conflicted ? f + "\nUnresolved conflict" : f);
+        item->setData(FileListDelegate::ConflictRole, conflicted);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
         item->setCheckState(Qt::Unchecked);
     }
@@ -413,8 +425,9 @@ void StagingWidget::loadChanges() {
             m_untrackedFiles = QSet<QString>(untracked.begin(), untracked.end());
             m_unstagedCount = changes.size();
             emit unstagedCountChanged(changes.size());
-            fillList(m_unstaged, changes);
-            fillList(m_staged, staged);
+            const QSet<QString> conflictSet(conflicts.begin(), conflicts.end());
+            fillList(m_unstaged, changes, conflictSet);
+            fillList(m_staged, staged, conflictSet);
             m_cleanLabel->setVisible(changes.isEmpty() && staged.isEmpty());
             refreshBanner(conflicts);
             if (!m_currentFile.isEmpty())
@@ -428,15 +441,37 @@ void StagingWidget::loadChanges() {
 
 void StagingWidget::refreshBanner(const QStringList &conflicts) {
     m_conflictBar->setVisible(m_opState.active());
-    if (!m_opState.active())
+    if (!m_opState.active()) {
+        m_prevConflictCount = 0;
         return;
-    QString label = QString("⚠ %1").arg(m_opState.actionName());
+    }
+    const int unresolved = conflicts.size();
+    QString label = QString("⚠ %1 in progress").arg(m_opState.actionName());
     if (m_opState.rebasing && !m_opState.rebaseHeadName.isEmpty())
         label += " " + m_opState.rebaseHeadName;
-    if (!conflicts.isEmpty())
-        label += QString(" — %1 conflicted file(s)").arg(conflicts.size());
+    if (unresolved > 0) {
+        label += QString(" — %1 unresolved conflict(s). Resolve them below, then Continue.")
+                     .arg(unresolved);
+    } else {
+        label += " — no conflicts left. Press Continue to finish.";
+    }
     m_conflictLabel->setText(label);
     m_skipBtn->setVisible(m_opState.rebasing);
+    // Continue only makes sense once every conflict is resolved; highlight
+    // Resolve… while there is work to do.
+    auto setAccent = [](QPushButton *button, bool on) {
+        button->setProperty("class", on ? "primary" : "");
+        button->style()->unpolish(button);
+        button->style()->polish(button);
+    };
+    const bool blocked = unresolved > 0;
+    m_continueBtn->setEnabled(!blocked);
+    m_continueBtn->setToolTip(blocked ? "Resolve all conflicts first" : QString());
+    setAccent(m_continueBtn, !blocked);
+    setAccent(m_resolveBtn, blocked);
+    if (blocked && m_prevConflictCount == 0)
+        emit conflictsDetected();
+    m_prevConflictCount = unresolved;
 }
 
 void StagingWidget::openConflictDialog() {

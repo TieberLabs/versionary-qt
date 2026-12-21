@@ -3,10 +3,12 @@
 #include "core/GitRunner.h"
 #include "git/OperationState.h"
 #include "git/ProgressParse.h"
+#include "git/RebaseSequence.h"
 #include "models/GitTypes.h"
 
 #include <QObject>
 #include <QSet>
+#include <QTemporaryDir>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -48,6 +50,11 @@ public:
     QMap<QString, int> branchCommitCounts();
     QString aheadBehind(const QString &branch, const QString &remote = "origin");
     void checkoutRef(const QString &ref);
+    // Stash all changes (tracked + untracked), check out ref, re-apply.
+    // Used when switching branches with a dirty worktree: plain checkout
+    // would refuse ("overwritten by checkout"). If re-applying conflicts,
+    // the branch is still switched and the stash is kept — the error says so.
+    void checkoutWithAutoStash(const QString &ref, const QString &stashMessage = {});
     // True when the current branch tracks an upstream branch.
     // Used to offer "--set-upstream" before pushing instead of parsing
     // (possibly localized) git error text.
@@ -75,6 +82,8 @@ public:
     // History (implemented in GitServiceHistory.cpp)
     QList<CommitInfo> commitLog(int skip, int limit, const QString &ref,
                                 const QString &query, bool all);
+    // Full commit message (subject + body), used to prefill reword edits.
+    QString commitFullMessage(const QString &oid);
     CommitDetails commitDetails(const QString &oid);
     QString commitFileDiff(const QString &oid, const QString &filepath, int context,
                            int perParent = -1, bool ignoreWhitespace = false);
@@ -136,6 +145,17 @@ public:
     void rebaseAbort();
     void rebaseContinue();
     void rebaseSkip();
+    // Interactive rebase: drive `git rebase -i` via GIT_SEQUENCE_EDITOR.
+    // A conflicted rebase stops mid-todo; rebaseContinue()/rebaseSkip() then
+    // keep applying the remaining entries, so the prepared reword messages
+    // survive until the rebase finishes or is aborted.
+    // `progress` (optional) reports terminal phases. `git rebase` emits no
+    // per-commit progress, so there are no intermediate percentages:
+    // "stopped" fires when the rebase halts mid-todo (a conflict — resolve via
+    // conflictedFiles()/ConflictDialog, then rebaseContinue()), and
+    // "completed" (100%) fires when the whole todo replays in one pass.
+    void rebaseInteractive(const QString &upstream, const Rebase::TodoList &todoList,
+                           ProgressCallback progress = {});
     QString stashDiff(const QString &ref);
     QList<CommitInfo> fileLog(const QString &path, int limit = 100);
     QList<BlameLine> blame(const QString &path, const QString &rev = "HEAD");
@@ -151,7 +171,7 @@ private:
                                TransportPlan &plan, const ProgressCallback &progress,
                                const std::shared_ptr<std::atomic_bool> &cancel);
     GitResult runOrThrow(const QStringList &args, const QProcessEnvironment &env,
-                         const QByteArray &input = {});
+                         const QByteArray &input = {}, bool allowEditors = false);
     GitResult runOrThrow(const QStringList &args);
     GitResult runWithInput(const QStringList &args, const QByteArray &input);
     void requireRepo() const;
@@ -162,4 +182,20 @@ private:
     AuthStore *m_auth = nullptr;
     SshStore *m_ssh = nullptr;
     ApiClient *m_api = nullptr;
+
+    // Reword-editor assets for an in-progress interactive rebase: the helper
+    // script, the prepared msg_N files, and a `plan` file that maps each
+    // expected GIT_EDITOR invocation to an action (copy a prepared message or
+    // keep git's). git re-invokes GIT_EDITOR for the resolved commit after a
+    // conflict stop and for every pending reword/squash entry when the rebase
+    // is resumed with --continue/--skip, so these must outlive the
+    // rebaseInteractive() call. Cleared when the rebase finishes, is aborted,
+    // or the selected repo changes.
+    std::unique_ptr<QTemporaryDir> m_rebaseEditorDir;
+    QString m_rebaseEditorRepo;
+    Rebase::TodoList m_rebaseTodo; // todo of the live rebase (plan building)
+    QString rebaseEditorScriptPath() const; // empty when no assets are live
+    void clearRebaseEditor();
+    void writeRebaseEditorPlan(const QStringList &instructions);
+    void prepareRebaseEditorResume(bool skipStopped);
 };

@@ -1,5 +1,6 @@
 #include "SourceTreeWidget.h"
 #include "AsyncHelper.h"
+#include "CheckoutPrompt.h"
 #include "CompareDialog.h"
 #include "DiffViewer.h"
 #include "RepoManager.h"
@@ -13,25 +14,23 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
-#include <QDrag>
 #include <QFont>
 #include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
-#include <QMimeData>
 #include <QMouseEvent>
 #include <QPointer>
 #include <QStyle>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <functional>
 #include <tuple>
 
 namespace {
 constexpr int kRoleKind = Qt::UserRole;
 constexpr int kRoleRef = Qt::UserRole + 1;
 constexpr int kRoleBase = Qt::UserRole + 2; // leaf text without marker/suffix
-const char *kBranchMime = "application/x-versionary-branch";
 
 QString leafBranch(QTreeWidgetItem *item) {
     if (!item)
@@ -117,6 +116,89 @@ void applyBadges(QTreeWidgetItem *parent, const QMap<QString, QString> &suffixes
             c->setText(0, base + suffixes.value(ref));
     }
 }
+
+// Branch tree that tracks a branch-onto-branch drag itself with plain mouse
+// events. Merging never leaves this tree, so a platform drag loop (QDrag) is
+// unnecessary — and skipping it avoids Wayland/X11 drag-event quirks. The
+// row under the cursor becomes current while dragging, which is the drop
+// target feedback.
+class BranchTreeWidget : public QTreeWidget {
+public:
+    explicit BranchTreeWidget(QWidget *parent = nullptr) : QTreeWidget(parent) {
+        // No native drag: the merge gesture is handled below.
+        setDragEnabled(false);
+    }
+
+    // Called on release over a valid target with (source branch, target).
+    std::function<void(const QString &, const QString &)> mergeRequested;
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        m_source.clear();
+        m_dragging = false;
+        if (event->button() == Qt::LeftButton) {
+            m_pressPos = event->position().toPoint();
+            m_source = leafBranch(itemAt(m_pressPos));
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (m_source.isEmpty() || !(event->buttons() & Qt::LeftButton)) {
+            QTreeWidget::mouseMoveEvent(event);
+            return;
+        }
+        const QPoint pos = event->position().toPoint();
+        if (!m_dragging) {
+            if ((pos - m_pressPos).manhattanLength() < QApplication::startDragDistance()) {
+                QTreeWidget::mouseMoveEvent(event);
+                return;
+            }
+            m_dragging = true;
+            setCursor(Qt::ClosedHandCursor);
+        }
+        if (QTreeWidgetItem *target = targetItemAt(pos, m_source))
+            setCurrentItem(target);
+        event->accept();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && m_dragging) {
+            const QString source = m_source;
+            m_dragging = false;
+            m_source.clear();
+            unsetCursor();
+            const QString target = targetRefAt(event->position().toPoint(), source);
+            if (!target.isEmpty() && mergeRequested)
+                mergeRequested(source, target);
+            event->accept();
+            return;
+        }
+        m_dragging = false;
+        m_source.clear();
+        QTreeWidget::mouseReleaseEvent(event);
+    }
+
+private:
+    // A drop is valid when it lands on a local branch leaf that is not the
+    // branch being dragged.
+    QTreeWidgetItem *targetItemAt(const QPoint &pos, const QString &source) const {
+        QTreeWidgetItem *item = itemAt(pos);
+        if (!item || item->data(0, kRoleKind).toString() != "local-branch"
+            || item->data(0, kRoleRef).toString() == source)
+            return nullptr;
+        return item;
+    }
+
+    QString targetRefAt(const QPoint &pos, const QString &source) const {
+        QTreeWidgetItem *item = targetItemAt(pos, source);
+        return item ? item->data(0, kRoleRef).toString() : QString();
+    }
+
+    QString m_source;
+    QPoint m_pressPos;
+    bool m_dragging = false;
+};
 } // namespace
 
 SourceTreeWidget::SourceTreeWidget(GitService *git, RepoManager *repos, QWidget *parent)
@@ -125,13 +207,17 @@ SourceTreeWidget::SourceTreeWidget(GitService *git, RepoManager *repos, QWidget 
     setAttribute(Qt::WA_StyledBackground, true);
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
-    m_tree = new QTreeWidget(this);
+    m_tree = new BranchTreeWidget(this);
     m_tree->setHeaderHidden(true);
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     m_tree->setMinimumWidth(200);
-    m_tree->setDragEnabled(false); // custom branch-merge drag below
-    m_tree->viewport()->setAcceptDrops(true);
-    m_tree->viewport()->installEventFilter(this);
+    // A branch leaf dragged onto another local branch merges it. The
+    // gesture is tracked by BranchTreeWidget itself, so no native drag
+    // mode (and no platform drag loop) is involved.
+    static_cast<BranchTreeWidget *>(m_tree)->mergeRequested =
+        [this](const QString &source, const QString &target) {
+            mergeBranches(source, target);
+        };
     layout->addWidget(m_tree);
     connect(m_tree, &QTreeWidget::itemDoubleClicked, this,
             &SourceTreeWidget::onItemDoubleClicked);
@@ -266,22 +352,50 @@ void SourceTreeWidget::openSubmoduleAsRepo(const QString &relPath) {
 }
 
 void SourceTreeWidget::checkoutBranch(const QString &branch) {
+    if (branch.trimmed().isEmpty())
+        return;
+    // NOTE: compare against the repo head state, not m_currentHead: the
+    // latter only refreshes when the async tree load completes, so rapid
+    // checkouts would see a stale value and wrongly skip the switch.
+    const QString current = m_repos->headState().branch;
+    if (!current.isEmpty() && branch == current)
+        return;
+    // Plain checkout refuses when local changes would be overwritten —
+    // offer to stash, switch, and re-apply instead of just failing.
+    bool useStash = false;
+    if (GitService::hasUncommittedChanges(m_repos->selectedPath())) {
+        const auto choice = CheckoutPrompt::askStashSwitch(this, branch);
+        if (choice == CheckoutPrompt::Choice::Cancel)
+            return;
+        useStash = (choice == CheckoutPrompt::Choice::StashAndSwitch);
+    }
     emit busyChanged(true);
     // headState() is computed inside the worker so that the blocking
     // `git branch --show-current` / `rev-parse` never run on the GUI thread.
     runBackground<HeadState>(
-        this, [this, branch] {
-            m_git->checkoutRef(branch);
+        this,
+        [this, branch, useStash] {
+            if (useStash)
+                m_git->checkoutWithAutoStash(
+                    branch, QString("Versionary auto-stash before checkout %1").arg(branch));
+            else
+                m_git->checkoutRef(branch);
             return m_git->headState();
         },
-        [this](const HeadState &head) {
+        [this, branch, useStash](const HeadState &head) {
             emit busyChanged(false);
             m_repos->setHeadState(head);
             emit branchesChanged();
+            emit stashChanged();
             refresh();
+            emit statusMessage(useStash ? "Switched to " + branch + " (changes restored)"
+                                        : "Switched to " + branch,
+                               false);
         },
         [this](const QString &e) {
             emit busyChanged(false);
+            emit stashChanged(); // auto-stash may have kept a stash entry
+            refresh();
             emit statusMessage(e, true);
         });
 }
@@ -301,8 +415,14 @@ void SourceTreeWidget::mergeBranches(const QString &source, const QString &targe
             emit branchesChanged();
             emit statusMessage("Merged " + source + " into " + target, false);
         },
-        [this](const QString &e) {
+        [this, source, target](const QString &e) {
             emit busyChanged(false);
+            // The merge may have failed *after* checking out the target
+            // branch and left conflicts in the worktree. Refresh every
+            // panel so the Changes tab shows the conflict banner/files
+            // instead of staying on the pre-merge snapshot.
+            refresh();
+            emit worktreeChanged();
             emit statusMessage(e, true);
         });
 }
@@ -368,6 +488,10 @@ void SourceTreeWidget::fastForward(const QString &branch) {
         },
         [this](const QString &e) {
             emit busyChanged(false);
+            // The checkout may have succeeded before the merge failed;
+            // refresh so the panels never show the previous branch.
+            refresh();
+            emit worktreeChanged();
             emit statusMessage(e, true);
         });
 }
@@ -380,22 +504,41 @@ void SourceTreeWidget::createPr(const QString &branch) {
 }
 
 void SourceTreeWidget::checkoutCommit(const QString &oid) {
+    if (oid.trimmed().isEmpty())
+        return;
+    bool useStash = false;
+    if (GitService::hasUncommittedChanges(m_repos->selectedPath())) {
+        const auto choice = CheckoutPrompt::askStashSwitch(this, oid.left(7), true);
+        if (choice == CheckoutPrompt::Choice::Cancel)
+            return;
+        useStash = (choice == CheckoutPrompt::Choice::StashAndSwitch);
+    }
     emit busyChanged(true);
     // headState() is computed inside the worker so that the blocking
     // `git branch --show-current` / `rev-parse` never run on the GUI thread.
     runBackground<HeadState>(
-        this, [this, oid] {
-            m_git->checkoutRef(oid);
+        this,
+        [this, oid, useStash] {
+            if (useStash)
+                m_git->checkoutWithAutoStash(
+                    oid, QString("Versionary auto-stash before checkout %1").arg(oid.left(7)));
+            else
+                m_git->checkoutRef(oid);
             return m_git->headState();
         },
-        [this](const HeadState &head) {
+        [this, useStash](const HeadState &head) {
             emit busyChanged(false);
             m_repos->setHeadState(head);
             emit branchesChanged();
+            emit stashChanged();
             refresh();
+            if (useStash)
+                emit statusMessage("Checked out commit (changes restored)", false);
         },
         [this](const QString &e) {
             emit busyChanged(false);
+            emit stashChanged();
+            refresh();
             emit statusMessage(e, true);
         });
 }
@@ -417,7 +560,12 @@ void SourceTreeWidget::showStashDiff(const QString &ref, const QString &patch) {
                 if (guard)
                     guard->close();
             },
-            [this](const QString &e) { emit statusMessage(e, true); });
+            [this](const QString &e) {
+                // A conflicted pop leaves the changes (and the stash) in
+                // place: refresh the panels so the conflicts are visible.
+                emit worktreeChanged();
+                emit statusMessage(e, true);
+            });
     });
     connect(dlg, &StashViewerDialog::dropRequested, this, [this, guard](const QString &r) {
         if (QMessageBox::question(this, "Drop Stash", "Drop this stash?") != QMessageBox::Yes)
@@ -455,7 +603,11 @@ void SourceTreeWidget::popStashRef(const QString &ref) {
             emit stashChanged();
             refresh();
         },
-        [this](const QString &e) { emit statusMessage(e, true); });
+        [this](const QString &e) {
+            // Conflicted pop: the worktree changed even though git failed.
+            emit worktreeChanged();
+            emit statusMessage(e, true);
+        });
 }
 
 void SourceTreeWidget::dropStashRef(const QString &ref) {
@@ -473,7 +625,10 @@ void SourceTreeWidget::dropStashRef(const QString &ref) {
 void SourceTreeWidget::applyStashFileRef(const QString &ref, const QString &file) {
     runBackgroundVoid(
         this, [this, ref, file] { m_git->applyStashFile(ref, file); },
-        [this, file] { emit statusMessage("Applied " + file, false); },
+        [this, file] {
+            emit worktreeChanged();
+            emit statusMessage("Applied " + file, false);
+        },
         [this](const QString &e) { emit statusMessage(e, true); });
 }
 
@@ -482,65 +637,6 @@ void SourceTreeWidget::showCompareDialog(const QString &ref) {
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->show();
     dlg->loadComparison();
-}
-
-bool SourceTreeWidget::eventFilter(QObject *watched, QEvent *event) {
-    if (watched != m_tree->viewport())
-        return QWidget::eventFilter(watched, event);
-    if (event->type() == QEvent::MouseButtonPress) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        m_dragBranch.clear();
-        if (me->button() == Qt::LeftButton) {
-            const QString branch = leafBranch(m_tree->itemAt(me->pos()));
-            if (!branch.isEmpty()) {
-                m_dragBranch = branch;
-                m_dragStart = me->pos();
-            }
-        }
-        return false;
-    }
-    if (event->type() == QEvent::MouseMove) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        if (!m_dragBranch.isEmpty() && (me->buttons() & Qt::LeftButton)
-            && (me->pos() - m_dragStart).manhattanLength()
-                >= QApplication::startDragDistance()) {
-            auto *mime = new QMimeData();
-            mime->setData(kBranchMime, m_dragBranch.toUtf8());
-            auto *drag = new QDrag(this);
-            drag->setMimeData(mime);
-            m_dragBranch.clear();
-            drag->exec(Qt::CopyAction);
-            return true;
-        }
-        return false;
-    }
-    if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove) {
-        auto *de = static_cast<QDragMoveEvent *>(event);
-        QTreeWidgetItem *target = m_tree->itemAt(de->position().toPoint());
-        const bool ok = de->mimeData()->hasFormat(kBranchMime) && target
-            && target->data(0, kRoleKind).toString() == "local-branch"
-            && target->data(0, kRoleRef).toString()
-                != QString::fromUtf8(de->mimeData()->data(kBranchMime));
-        if (ok) {
-            de->acceptProposedAction();
-            return true;
-        }
-        return false;
-    }
-    if (event->type() == QEvent::Drop) {
-        auto *de = static_cast<QDropEvent *>(event);
-        QTreeWidgetItem *target = m_tree->itemAt(de->position().toPoint());
-        const QString source = QString::fromUtf8(de->mimeData()->data(kBranchMime));
-        if (target && target->data(0, kRoleKind).toString() == "local-branch"
-            && !source.isEmpty()
-            && target->data(0, kRoleRef).toString() != source) {
-            mergeBranches(source, target->data(0, kRoleRef).toString());
-            de->acceptProposedAction();
-            return true;
-        }
-        return false;
-    }
-    return QWidget::eventFilter(watched, event);
 }
 
 void SourceTreeWidget::onContextMenu(const QPoint &pos) {
@@ -621,6 +717,8 @@ void SourceTreeWidget::onContextMenu(const QPoint &pos) {
             runBackground<bool>(
                 this, [this, ref] { return m_git->resetSubmodule(ref); },
                 [this](bool ok) {
+                    if (ok)
+                        emit worktreeChanged();
                     emit statusMessage(ok ? "Submodule reset."
                                            : "Submodule worktree is dirty — reset refused.",
                                        !ok);

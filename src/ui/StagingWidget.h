@@ -33,6 +33,9 @@ signals:
     void operationFinished();
     void unstagedCountChanged(int count);
     void busyChanged(bool busy);
+    // Emitted when unresolved conflicts first appear (count goes 0 -> N),
+    // so the window can bring the Changes tab forward.
+    void conflictsDetected();
 
 private slots:
     void loadChanges();
@@ -60,7 +63,8 @@ private slots:
     void toggleCheckAllStaged(int state);
 
 private:
-    void fillList(QListWidget *list, const QStringList &files);
+    void fillList(QListWidget *list, const QStringList &files,
+                  const QSet<QString> &conflicts);
     QStringList checkedFiles(QListWidget *list) const;
     void setAllChecked(QListWidget *list, bool checked);
     void loadDiffFor(const QString &file, const QString &bucket);
@@ -98,10 +102,12 @@ private:
     class QCheckBox *m_amendBox = nullptr;
     QWidget *m_conflictBar = nullptr;
     QLabel *m_conflictLabel = nullptr;
+    QPushButton *m_resolveBtn = nullptr;
     QPushButton *m_continueBtn = nullptr;
     QPushButton *m_skipBtn = nullptr;
     OperationState m_opState;
     QStringList m_conflicts;
+    int m_prevConflictCount = 0;
     QStringList m_submodules;
     QSet<QString> m_untrackedFiles;
     QString m_currentFile;
