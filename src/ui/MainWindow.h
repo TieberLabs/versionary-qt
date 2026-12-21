@@ -69,7 +69,9 @@ private slots:
     void pushPlain();
     void pushWithUpstream();
     void openStashDialog();
-    void openBranchDialog();
+    // `baseRef` empty → fall back to HEAD (toolbar path). Registered as a
+    // slot so tests can invoke it with an explicit base via the meta-object.
+    void openBranchDialog(const QString &baseRef = QString());
     void openCloneDialog();
     void openSettings();
     void openSupportLink();

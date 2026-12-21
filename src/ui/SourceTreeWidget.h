@@ -29,7 +29,8 @@ signals:
     void busyChanged(bool busy);
     void pullRequested();
     void pushRequested();
-    void addBranchRequested();
+    // `baseRef` is the branch the user right-clicked (empty = no selection).
+    void addBranchRequested(const QString &baseRef);
 
 private slots:
     void onItemDoubleClicked(QTreeWidgetItem *item, int column);

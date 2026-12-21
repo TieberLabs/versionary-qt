@@ -565,7 +565,9 @@ void HistoryWidget::checkoutSelected() {
         return;
     }
     emit busyChanged(true);
-    runBackgroundVoid(
+    // headState() is computed inside the worker so that the blocking
+    // `git branch --show-current` / `rev-parse` never run on the GUI thread.
+    runBackground<HeadState>(
         this,
         [this, oid, useStash] {
             if (useStash)
@@ -573,10 +575,11 @@ void HistoryWidget::checkoutSelected() {
                     oid, QString("Versionary auto-stash before checkout %1").arg(oid.left(7)));
             else
                 m_git->checkoutRef(oid);
+            return m_git->headState();
         },
-        [this, useStash] {
+        [this, useStash](const HeadState &head) {
             emit busyChanged(false);
-            m_repos->setHeadState(m_git->headState());
+            m_repos->setHeadState(head);
             emit branchesChanged();
             if (useStash)
                 emit statusMessage("Checked out commit (changes restored)", false);

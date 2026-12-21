@@ -98,6 +98,9 @@ GitResult GitService::runWithInput(const QStringList &args, const QByteArray &in
 std::pair<QString, QString> GitService::credentialsFor(const QString &host) {
     if (!m_auth || !m_api)
         return {"x-access-token", {}};
+    // Linked accounts only, ordered by display label: the first one wins for
+    // plain fetch/push/clone (no per-repo account picker yet). Unlinked
+    // placeholders never appear here.
     const QStringList accounts = m_auth->accountsForHost(host);
     if (accounts.isEmpty())
         return {"x-access-token", {}};
@@ -111,6 +114,8 @@ std::pair<QString, QString> GitService::credentialsFor(const QString &host) {
         if (host == "gitlab.com")
             return {"oauth2", m_api->ensureGitlabToken(rec.token)};
         if (host == "bitbucket.org") {
+            // saveOAuth preserves the profile label, so a token refresh can't
+            // wipe the user's chosen name.
             auto onRefresh = [&](const ApiClient::BitbucketTokens &t) {
                 m_auth->saveOAuth(host, "bitbucket", account, t.accessToken,
                                   t.refreshToken, t.expiresAt);
@@ -312,11 +317,13 @@ bool GitService::currentBranchHasUpstream() {
     return r.ok();
 }
 
-void GitService::addBranch(const QString &name, bool checkout) {
-    if (checkout)
-        runOrThrow({"checkout", "-b", name});
-    else
-        runOrThrow({"branch", name});
+void GitService::addBranch(const QString &name, bool checkout, const QString &baseRef) {
+    QStringList args = checkout ? QStringList({"checkout", "-b", name})
+                                : QStringList({"branch", name});
+    const QString base = baseRef.trimmed();
+    if (!base.isEmpty())
+        args << base; // start point: branch, tag, remote ref or OID
+    runOrThrow(args);
 }
 
 void GitService::renameBranch(const QString &oldName, const QString &newName, bool renameRemote) {
