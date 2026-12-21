@@ -268,6 +268,7 @@ private slots:
         QVERIFY(vaultFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
         vaultFile.write(QJsonDocument(vault).toJson(QJsonDocument::Compact));
         vaultFile.flush();
+        vaultFile.close(); // release the handle before AuthStore reads it (Windows)
 
         const auto infos = store.listAccountInfos();
         QCOMPARE(infos.size(), 1);
