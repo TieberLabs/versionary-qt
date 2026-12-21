@@ -1,5 +1,6 @@
 #include "HistoryWidget.h"
 #include "AsyncHelper.h"
+#include "CheckoutPrompt.h"
 #include "ConflictDialog.h"
 #include "DiffViewer.h"
 #include "HistoryDelegate.h"
@@ -28,6 +29,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSet>
 #include <QSettings>
 #include <QSplitter>
@@ -227,6 +229,41 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
 }
 
 void HistoryWidget::refresh() {
+    if (m_repos->selectedPath().isEmpty()) {
+        m_selectedOid.clear();
+        m_currentFile.clear();
+        m_details->clear();
+        m_files->clear();
+        m_diffFileLabel->setText("No file selected");
+        m_diff->setDiff({});
+        m_sideDiff->setDiff({});
+        updateEmptyLabel();
+        return;
+    }
+    // Refreshes now also run on fetch/activation. Keep the selected commit
+    // and the scroll position when it still exists, so a background
+    // refresh does not yank the user back to the top.
+    const QString keepOid = m_selectedOid;
+    const int scroll = m_log->verticalScrollBar()->value();
+    updateScopeButtons();
+    m_model->reload(m_search->text());
+    int keepRow = -1;
+    if (!keepOid.isEmpty()) {
+        for (int row = 0; row < m_model->rowCount(); ++row) {
+            if (m_model->data(m_model->index(row, 0), CommitLogModel::OidRole).toString()
+                == keepOid) {
+                keepRow = row;
+                break;
+            }
+        }
+    }
+    if (keepRow >= 0) {
+        m_selectedOid = keepOid;
+        m_log->setCurrentIndex(m_model->index(keepRow, 0));
+        m_log->verticalScrollBar()->setValue(scroll);
+        updateEmptyLabel();
+        return;
+    }
     m_selectedOid.clear();
     m_currentFile.clear();
     m_details->clear();
@@ -234,12 +271,6 @@ void HistoryWidget::refresh() {
     m_diffFileLabel->setText("No file selected");
     m_diff->setDiff({});
     m_sideDiff->setDiff({});
-    if (m_repos->selectedPath().isEmpty()) {
-        updateEmptyLabel();
-        return;
-    }
-    updateScopeButtons();
-    m_model->reload(m_search->text());
     if (m_model->rowCount() > 0)
         m_log->setCurrentIndex(m_model->index(0, 0));
     updateEmptyLabel();
@@ -511,19 +542,36 @@ void HistoryWidget::checkoutSelected() {
         emit statusMessage("Select a commit first", true);
         return;
     }
-    if (QMessageBox::question(this, "Checkout Commit",
-                              "Check out " + m_selectedOid.left(7)
-                                  + "? (detached HEAD)")
-        != QMessageBox::Yes)
-        return;
     const QString oid = m_selectedOid;
+    // Dirty worktree: fold the detached-HEAD confirmation into the
+    // stash prompt instead of asking twice.
+    bool useStash = false;
+    if (GitService::hasUncommittedChanges(m_repos->selectedPath())) {
+        const auto choice = CheckoutPrompt::askStashSwitch(this, oid.left(7), true);
+        if (choice == CheckoutPrompt::Choice::Cancel)
+            return;
+        useStash = (choice == CheckoutPrompt::Choice::StashAndSwitch);
+    } else if (QMessageBox::question(this, "Checkout Commit",
+                                     "Check out " + oid.left(7) + "? (detached HEAD)")
+               != QMessageBox::Yes) {
+        return;
+    }
     emit busyChanged(true);
     runBackgroundVoid(
-        this, [this, oid] { m_git->checkoutRef(oid); },
-        [this] {
+        this,
+        [this, oid, useStash] {
+            if (useStash)
+                m_git->checkoutWithAutoStash(
+                    oid, QString("Versionary auto-stash before checkout %1").arg(oid.left(7)));
+            else
+                m_git->checkoutRef(oid);
+        },
+        [this, useStash] {
             emit busyChanged(false);
             m_repos->setHeadState(m_git->headState());
             emit branchesChanged();
+            if (useStash)
+                emit statusMessage("Checked out commit (changes restored)", false);
         },
         [this](const QString &e) {
             emit busyChanged(false);
