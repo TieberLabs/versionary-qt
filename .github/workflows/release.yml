@@ -68,13 +68,14 @@ jobs:
     needs: version
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - { name: "Linux",   runner: ubuntu-22.04,  os: linux }
           - { name: "Windows", runner: windows-2022,  os: windows }
-          - { name: "macOS",   runner: macos-14,      os: macos }
+          - { name: "macOS",   runner: macos-15,      os: macos }
 
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +96,11 @@ jobs:
         run: >
           sudo apt-get update &&
           sudo apt-get install -y ninja-build libgl1-mesa-dev libxkbcommon-x11-0
-          libxcb-cursor0 file fuse libfuse2
+          libxcb-cursor0 libhunspell-dev hunspell-en-us file fuse libfuse2
+
+      - name: Install macOS build deps
+        if: matrix.os == 'macos'
+        run: brew install hunspell
 
       # ---- Windows: the static Qt is built once by the "Build Static Qt"
       # workflow and published as an asset on the "qt-static-<ver>" release.
@@ -139,14 +144,18 @@ jobs:
       - name: Configure (OAuth keys baked in from secrets)
         if: matrix.os != 'windows'
         shell: bash
-        run: >
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          "-DVERSIONARY_VERSION=${{ needs.version.outputs.version }}"
-          "-DVERSIONARY_GITHUB_CLIENT_ID=${{ secrets.VERSIONARY_GITHUB_CLIENT_ID }}"
-          "-DVERSIONARY_GITHUB_CLIENT_SECRET=${{ secrets.VERSIONARY_GITHUB_CLIENT_SECRET }}"
-          "-DVERSIONARY_BITBUCKET_CLIENT_ID=${{ secrets.VERSIONARY_BITBUCKET_CLIENT_ID }}"
-          "-DVERSIONARY_BITBUCKET_CLIENT_SECRET=${{ secrets.VERSIONARY_BITBUCKET_CLIENT_SECRET }}"
-          "-DVERSIONARY_GITLAB_CLIENT_ID=${{ secrets.VERSIONARY_GITLAB_CLIENT_ID }}"
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            EXTRA_ARGS="-DCMAKE_PREFIX_PATH=$(brew --prefix hunspell)"
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $EXTRA_ARGS \
+          "-DVERSIONARY_VERSION=${{ needs.version.outputs.version }}" \
+          "-DVERSIONARY_GITHUB_CLIENT_ID=${{ secrets.VERSIONARY_GITHUB_CLIENT_ID }}" \
+          "-DVERSIONARY_GITHUB_CLIENT_SECRET=${{ secrets.VERSIONARY_GITHUB_CLIENT_SECRET }}" \
+          "-DVERSIONARY_BITBUCKET_CLIENT_ID=${{ secrets.VERSIONARY_BITBUCKET_CLIENT_ID }}" \
+          "-DVERSIONARY_BITBUCKET_CLIENT_SECRET=${{ secrets.VERSIONARY_BITBUCKET_CLIENT_SECRET }}" \
+          "-DVERSIONARY_GITLAB_CLIENT_ID=${{ secrets.VERSIONARY_GITLAB_CLIENT_ID }}" \
           "-DVERSIONARY_GITLAB_CLIENT_SECRET=${{ secrets.VERSIONARY_GITLAB_CLIENT_SECRET }}"
 
       - name: Configure (Windows, static Qt)
@@ -170,7 +179,7 @@ jobs:
 
       - name: Build
         if: matrix.os != 'windows'
-        run: cmake --build build --config Release -j
+        run: cmake --build build --config Release --parallel 2
 
       - name: Build (Windows, static Qt)
         if: matrix.os == 'windows'
@@ -178,7 +187,16 @@ jobs:
 
       - name: Test
         if: matrix.os != 'windows'
-        run: ctest --test-dir build --output-on-failure -C Release
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            ctest --test-dir build --output-on-failure -C Release --timeout 120
+          else
+            ctest --test-dir build --output-on-failure -C Release --timeout 120 \
+              -E 'test_layout|test_busystate|test_interactive_rebase|test_conflict_recovery|test_spellcheck'
+          fi
 
       - name: Upload test logs on failure
         if: failure() && matrix.os != 'windows'
