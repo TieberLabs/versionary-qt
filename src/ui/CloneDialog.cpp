@@ -17,16 +17,6 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-namespace {
-QString providerLabel(const QString &provider) {
-    if (provider == "github")
-        return "GitHub";
-    if (provider == "bitbucket")
-        return "Bitbucket";
-    return "GitLab";
-}
-} // namespace
-
 CloneDialog::CloneDialog(AuthStore *auth, ApiClient *api, SshStore *ssh,
                          const WorkspaceState &workspaces, QWidget *parent)
     : QDialog(parent), m_auth(auth), m_api(api), m_ssh(ssh) {
@@ -122,10 +112,14 @@ void CloneDialog::refreshAccounts() {
     const QSignalBlocker b(m_account);
     m_account->clear();
     m_account->addItem("No account (public/manual clone)", "");
-    for (const AuthStore::HostAccounts &h : m_auth->listAccounts()) {
-        for (const QString &acc : h.accounts)
-            m_account->addItem(QString("%1 — %2").arg(providerLabel(h.provider), acc),
-                               h.host + ":" + acc);
+    // Linked accounts only, shown by display label ("GitHub — Work"); the
+    // combo data keeps the stable host:account internal key.
+    for (const AuthStore::AccountInfo &info : m_auth->listAccountInfos()) {
+        if (!info.linked)
+            continue;
+        m_account->addItem(QString("%1 — %2").arg(AuthStore::providerLabel(info.provider),
+                                                 info.label),
+                           info.host + ":" + info.account);
     }
     m_account->setEnabled(m_account->count() > 1);
 }
