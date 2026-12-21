@@ -29,7 +29,11 @@ struct GitService::TransportPlan {
 GitService::GitService(AuthStore *auth, SshStore *ssh, ApiClient *api, QObject *parent)
     : QObject(parent), m_auth(auth), m_ssh(ssh), m_api(api) {}
 
-void GitService::setRepoPath(const QString &path) { m_repo = path; }
+void GitService::setRepoPath(const QString &path) {
+    if (path != m_repo)
+        clearRebaseEditor(); // assets from the previous repo are stale
+    m_repo = path;
+}
 
 void GitService::requireRepo() const {
     if (m_repo.isEmpty())
@@ -75,9 +79,9 @@ QString GitService::normalizeRelPath(const QString &path) {
 }
 
 GitResult GitService::runOrThrow(const QStringList &args, const QProcessEnvironment &env,
-                                 const QByteArray &input) {
+                                 const QByteArray &input, bool allowEditors) {
     requireRepo();
-    const GitResult r = m_git.run(args, m_repo, env, input);
+    const GitResult r = m_git.run(args, m_repo, env, input, 120000, allowEditors);
     if (!r.ok())
         throw GitException(formatGitError(r));
     return r;
@@ -264,6 +268,42 @@ void GitService::checkoutRef(const QString &ref) {
     runOrThrow({"checkout", ref});
     if (hasSubmodules())
         m_git.run({"submodule", "update", "--init", "--recursive"}, m_repo);
+}
+
+void GitService::checkoutWithAutoStash(const QString &ref, const QString &stashMessage) {
+    requireRepo();
+    const QString target = ref.trimmed();
+    if (target.isEmpty())
+        throw GitException("No branch or commit given to check out.");
+    if (!hasUncommittedChanges(m_repo)) {
+        checkoutRef(target);
+        return;
+    }
+    const QString msg = stashMessage.trimmed().isEmpty()
+        ? QString("Versionary auto-stash before checkout %1").arg(target)
+        : stashMessage.trimmed();
+    runOrThrow({"stash", "push", "-u", "-m", msg});
+    try {
+        runOrThrow({"checkout", target});
+    } catch (...) {
+        // Checkout failed after stashing: restore the worktree so the user
+        // ends up where they started, then propagate the checkout error.
+        try {
+            m_git.run({"stash", "pop", "stash@{0}"}, m_repo);
+        } catch (...) {
+        }
+        throw;
+    }
+    if (hasSubmodules())
+        m_git.run({"submodule", "update", "--init", "--recursive"}, m_repo);
+    const GitResult pop = m_git.run({"stash", "pop", "stash@{0}"}, m_repo);
+    if (!pop.ok()) {
+        throw GitException(
+            QString("Switched, but the stashed changes could not be re-applied cleanly.\n"
+                    "Your changes are kept in the stash — resolve the conflicts, "
+                    "then drop the stash.\n\n")
+            + formatGitError(pop));
+    }
 }
 
 bool GitService::currentBranchHasUpstream() {

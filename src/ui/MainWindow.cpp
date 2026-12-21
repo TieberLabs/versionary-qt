@@ -158,6 +158,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
             &MainWindow::refreshAfterBranchChange);
     connect(m_sourceTree, &SourceTreeWidget::stashChanged, this,
             &MainWindow::refreshAfterBranchChange);
+    connect(m_sourceTree, &SourceTreeWidget::worktreeChanged, this,
+            &MainWindow::refreshAfterBranchChange);
     connect(m_sourceTree, &SourceTreeWidget::pullRequested, this, &MainWindow::doPull);
     connect(m_sourceTree, &SourceTreeWidget::pushRequested, this, &MainWindow::doPush);
     connect(m_sourceTree, &SourceTreeWidget::addBranchRequested, this,
@@ -167,6 +169,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(m_staging, &StagingWidget::committed, this, &MainWindow::refreshAfterBranchChange);
     connect(m_staging, &StagingWidget::operationFinished, this,
             &MainWindow::refreshAfterBranchChange);
+    connect(m_staging, &StagingWidget::conflictsDetected, this, [this] {
+        // Conflicts are easy to miss in the status bar alone: bring the
+        // Changes tab forward so the banner and red conflict rows are seen.
+        m_rightTabs->setCurrentWidget(m_staging);
+        statusBar()->showMessage("Conflicts need resolving — see the Changes tab.", 8000);
+    });
     connect(m_staging, &StagingWidget::unstagedCountChanged, this, [&](int n) {
         m_rightTabs->setTabText(0, n > 0 ? QString("Changes (%1)").arg(n) : "Changes");
     });
@@ -381,9 +389,9 @@ void MainWindow::doFetch() {
             m_autoFetchFailures = 0;
             if (m_fetchLabel)
                 m_fetchLabel->setText(formatFetchTime(m_lastFetch));
-            refreshHead();
-            m_sourceTree->refresh();
-            m_staging->refresh();
+            // A fetch updates remote refs; every panel (including History,
+            // which may show remote-only commits) must re-read them.
+            refreshAfterBranchChange();
         },
         [this](const QString &e) {
             setBusy(false);
@@ -473,9 +481,7 @@ void MainWindow::doFetchAll() {
             m_lastFetch = QDateTime::currentDateTime();
             if (m_fetchLabel)
                 m_fetchLabel->setText(formatFetchTime(m_lastFetch));
-            refreshHead();
-            m_sourceTree->refresh();
-            m_staging->refresh();
+            refreshAfterBranchChange();
             if (res.errors.isEmpty())
                 showStatus(formatFetchAllSummary(res.errors, total), false);
             else
@@ -515,6 +521,9 @@ void MainWindow::doPull() {
                 progress->deleteLater();
             }
             setBusy(false);
+            // A conflicting pull leaves MERGE_HEAD and conflicted files
+            // behind; refresh so Changes shows them.
+            refreshAfterBranchChange();
             showOpError("Pull", e);
         });
 }
@@ -823,10 +832,9 @@ void MainWindow::onApplicationStateChanged(Qt::ApplicationState state) {
     if (m_repos->selectedPath().isEmpty() || m_header->isBusy())
         return;
     // Local changes always refresh on refocus; the network fetch below
-    // stays on its throttle.
-    refreshHead();
-    m_sourceTree->refresh();
-    m_staging->refresh();
+    // stays on its throttle. History refreshes too: external commits made
+    // while the window was inactive would otherwise never show up.
+    refreshAfterBranchChange();
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (now - m_lastFocusFetch < 60000)
         return;

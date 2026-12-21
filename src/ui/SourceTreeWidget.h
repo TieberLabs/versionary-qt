@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QPoint>
 #include <QStringList>
 #include <QWidget>
 
@@ -23,14 +22,15 @@ signals:
     void statusMessage(const QString &message, bool error);
     void branchesChanged();
     void stashChanged();
+    // The worktree/index changed without a ref change (conflicted merge or
+    // stash pop, partial stash apply, submodule reset). MainWindow refreshes
+    // every panel so the Changes tab can surface conflicts.
+    void worktreeChanged();
     void busyChanged(bool busy);
     void pullRequested();
     void pushRequested();
     // `baseRef` is the branch the user right-clicked (empty = no selection).
     void addBranchRequested(const QString &baseRef);
-
-protected:
-    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private slots:
     void onItemDoubleClicked(QTreeWidgetItem *item, int column);
@@ -63,6 +63,4 @@ private:
     QTreeWidget *m_tree;
     QStringList m_localBranches;
     QString m_currentHead;
-    QString m_dragBranch;
-    QPoint m_dragStart;
 };
