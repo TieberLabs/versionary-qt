@@ -1,9 +1,11 @@
 #include "core/GitRunner.h"
+#include "ui/HistoryWidget.h"
 #include "ui/MainWindow.h"
 #include "ui/OperationProgressDialog.h"
 #include "ui/StagingWidget.h"
 
 #include <QFile>
+#include <QListView>
 #include <QListWidget>
 #include <QMenuBar>
 #include <QTemporaryDir>
@@ -198,6 +200,40 @@ private slots:
             shown = stagedFile("act2.txt");
         }
         QVERIFY2(shown, "staging missed the new file inside the throttle");
+    }
+
+    // A fetch used to refresh head/tree/staging but not History, so new
+    // commits stayed invisible until the user switched repositories.
+    void fetchRefreshesHistory() {
+        QTimer killer;
+        killer.setInterval(100);
+        connect(&killer, &QTimer::timeout, [] {
+            if (QWidget *modal = QApplication::activeModalWidget())
+                modal->close();
+        });
+        killer.start();
+
+        MainWindow w;
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w, 15000));
+        QTRY_VERIFY_WITH_TIMEOUT(!w.isBusy(), 15000);
+        auto *history = w.findChild<HistoryWidget *>();
+        QVERIFY(history != nullptr);
+        auto *log = history->findChild<QListView *>();
+        QVERIFY(log != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(log->model()->rowCount() > 0, 15000);
+        const int before = log->model()->rowCount();
+
+        GitRunner git;
+        const GitResult commit =
+            git.run({"commit", "--allow-empty", "-m", "external commit"}, m_work);
+        QVERIFY2(commit.ok(), qPrintable(commit.stderrText));
+        // The panel never polls on its own: this guards a vacuous pass.
+        QCOMPARE(log->model()->rowCount(), before);
+
+        QVERIFY(QMetaObject::invokeMethod(&w, "doFetch"));
+        QTRY_VERIFY_WITH_TIMEOUT(!w.isBusy(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(log->model()->rowCount() > before, 15000);
     }
 
     void supportLinkIsWired() {        // Same Ko-fi page as the badge in the old client. Actions are only
