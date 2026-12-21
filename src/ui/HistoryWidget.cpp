@@ -336,15 +336,23 @@ QList<CommitInfo> HistoryWidget::loadPage(int skip, int limit, const QString &qu
     static constexpr int kSearchLimit = 500;
     const QString q = query.trimmed();
     if (!q.isEmpty()) {
-        if (skip > 0)
-            return {};
-        QList<CommitInfo> all = m_git->commitLog(0, kSearchLimit, scopeRef(), {}, true);
-        all.erase(std::remove_if(all.begin(), all.end(),
-                                 [&](const CommitInfo &c) {
-                                     return !CommitLogModel::matchesQuery(c, q);
-                                 }),
-                  all.end());
-        return all;
+        // Search filters client-side (the backend --grep only matches
+        // messages), so fetch the bounded result set once and page through
+        // it. Without this the model would request page 2, get an empty
+        // page and stop at 100 hits.
+        const QString key = q + '\x1f' + m_repos->selectedPath() + '\x1f' + scopeRef();
+        if (m_searchKey != key) {
+            QList<CommitInfo> all =
+                m_git->commitLog(0, kSearchLimit, scopeRef(), {}, m_showAll);
+            all.erase(std::remove_if(all.begin(), all.end(),
+                                     [&](const CommitInfo &c) {
+                                         return !CommitLogModel::matchesQuery(c, q);
+                                     }),
+                      all.end());
+            m_searchResults = all;
+            m_searchKey = key;
+        }
+        return m_searchResults.mid(skip, limit);
     }
     return m_git->commitLog(skip, limit, scopeRef(), {}, m_showAll);
 }

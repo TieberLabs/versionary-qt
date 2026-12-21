@@ -95,4 +95,7 @@ private:
     QString m_selectedOid;
     QString m_currentFile;
     bool m_ignoreWs = false;
+    // Client-side search results, paged by the model after the first fetch.
+    QList<CommitInfo> m_searchResults;
+    QString m_searchKey;
 };

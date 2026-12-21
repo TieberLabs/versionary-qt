@@ -80,10 +80,12 @@ void CommitLogModel::loadPage() {
         m_exhausted = true;
         return;
     }
+    if (page.isEmpty()) {
+        m_exhausted = true;
+        return;
+    }
     if (page.size() < kPageSize)
         m_exhausted = true;
-    if (page.isEmpty())
-        return;
     beginInsertRows({}, m_commits.size(), m_commits.size() + page.size() - 1);
     m_commits.append(page);
     endInsertRows();
