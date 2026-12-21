@@ -17,7 +17,7 @@ Get the latest build for your platform from the
 | Platform | File | How to run |
 |----------|------|------------|
 | Linux | `Versionary-<ver>-Linux-x86_64.AppImage` | `chmod +x *.AppImage && ./Versionary-*.AppImage` (Qt bundled, no install needed) |
-| Windows | `Versionary-<ver>-Windows-x86_64.zip` | Unzip and run `bin/Versionary.exe` (Qt DLLs included) |
+| Windows | `Versionary-<ver>-Windows-x86_64.exe` | Single self-contained exe — download and run (Qt, CRT and icon embedded; no install, no DLLs) |
 | macOS (Apple Silicon) | `Versionary-<ver>-macOS-arm64.dmg` | Open the DMG, drag to Applications. First launch: right-click → Open (unsigned build) |
 
 Requires `git` on PATH.
@@ -32,8 +32,13 @@ Requires `git` on PATH.
 - Staging: stage/unstage/discard per file or all, partial line-level
   stage/discard/unstage via clickable diff margin, commit, delete
   untracked files from disk (to the system trash)
-- History: paginated searchable log, commit details, per-file diffs,
-  tags, detached-HEAD checkout, blame, file history
+- History: paginated searchable log with a colored commit graph (branch
+  lanes), commit details, per-file diffs, tags, detached-HEAD checkout,
+  blame, file history
+- Interactive rebase from the History log: pick, reword, squash, fixup,
+  and drop with drag-and-drop reordering and full-message editing;
+  conflicts open the conflict dialog and continue via rebase
+  --continue/--skip/--abort, with an optional push when the rebase completes
 - Stash: push with file checklist, apply/pop/drop/rename, stash viewer
 - Submodules: list, reset to recorded commit, auto sync on fetch/pull/clone
 - OAuth login for GitHub, Bitbucket, and GitLab (works out of the box in
